@@ -80,6 +80,7 @@ How the numbers were produced and how to rerun them: [docs/ampere/BENCHMARKS_AND
 ## Requirements
 
 - Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
+- Or an NVIDIA Ampere GPU (compute capability 8.6, e.g. **RTX 30 series**: RTX 3060 / 3060 Ti / 3080): the Ampere port runs the engine with the experts in system RAM - measured at 90 +/- 4 t/s decode on an RTX 3060 12 GB + RTX 3060 Ti 8 GB ([ampere notes](docs/ampere/README.md), [benchmarks](docs/ampere/BENCHMARKS_AND_USAGE.md)).
 - Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
 - Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1), built from source ([Arm64](docs/arm64.md#windows-on-arm)).
 - CUDA 13.
