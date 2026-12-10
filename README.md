@@ -1,63 +1,71 @@
 # Basalt Ampere (sm_86) port
 
-> اجرای [Basalt](https://github.com/jesdga95/basalt) - موتور استنتاج LLM محلی - روی کارت‌های NVIDIA Ampere / سری RTX 30.
+**English** | [فارسی](README.fa.md)
+
+> Running [Basalt](https://github.com/jesdga95/basalt) - a local LLM inference engine - on NVIDIA Ampere / RTX 30 series GPUs.
 
 ![Platform](https://img.shields.io/badge/tested%20on-Ubuntu%20x86--64-orange)
 ![GPU](https://img.shields.io/badge/GPU-RTX%2030%20series%20(Ampere%20sm__86)-76B900?logo=nvidia&logoColor=white)
 ![Models](https://img.shields.io/badge/validated%20models-2-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-> **این مخزن چیست:** یک snapshot از سورس Basalt به‌همراه پورت Ampere (sm_86). همه چیز درباره خود پروژه بالادستی (فهرست مدل‌ها، ویژگی‌ها) در [`README.upstream.md`](README.upstream.md) است؛ این صفحه فقط درباره‌ی همین پورت است. گزارش کامل پورت: [`docs/ampere/README.md`](docs/ampere/README.md).
+> **What this repo is:** a snapshot of the Basalt source with the Ampere (sm_86) port. Everything about the upstream project (model list, feature set) lives in [`README.upstream.md`](README.upstream.md); this page is about the port only. Full port report: [`docs/ampere/README.md`](docs/ampere/README.md).
 
-## روی سری ۵۰ (Blackwell) اجرا می‌شود؟
+## Which GPUs can run it - RTX 30 and RTX 50 series?
 
-**بله.** سری RTX 50 همان Blackwell است (sm_120) و Basalt از اول برای همین ساخته شده است:
+**Both.** The port adds sm_86 support without removing anything, so the same project runs on the older Ampere cards and on the newer Blackwell ones:
 
-- روی کارت ۵۰ سری از **بیلد اصلی/بالادستی** استفاده کنید؛ این پورت فقط مسیرهای sm_86 را اضافه می‌کند و مسیرهای sm_120 (FP8 MMA بومی، TMA، PDL) دست‌نخورده می‌مانند.
-- همان پک‌های مدل `.basalt` روی هر دو نسل کار می‌کنند (NVFP4 روی Blackwell بومی‌ست).
-- صادقانه: این پورت روی کارت ۵۰ سری **تست نشده** - جعبه تست فقط RTX 3060 + 3060 Ti است. بنابراین «انتظار می‌رود» نه «تأیید شده».
+| GPU | Architecture | Status with this project |
+|---|---|---|
+| **RTX 30 series** (3060, 3060 Ti, 3080, ...) | Ampere, sm_86 | ✅ Tested - Ubuntu only, with two model packs (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`) |
+| **RTX 50 series** (5060, 5070, 5080, 5090) | Blackwell, sm_120 | ✅ Expected to work - this is Basalt's original target |
 
-## چه چیزی تست شد (و چه چیزی نه)
+- **RTX 50:** the sm_120-only paths (native FP8 MMA, TMA, PDL) are untouched - the port only opens guards below sm_90. Use the normal upstream build on a 50-series machine.
+- **RTX 30:** `cmake/target_arch.cmake` now lists sm_86, and the port was validated on this architecture.
+- The same `.basalt` model packs work on both generations (NVFP4 is native on Blackwell).
+- Honest caveat: the port has **not** been tested on a 50-series card (the test box is a 3060 + 3060 Ti), and Windows on Ampere is untested. Build for the architecture of the machine you run on (sm_86 or sm_120).
 
-| | |
-|---|---|
-| سیستم‌عامل | **فقط Ubuntu x86-64** - ویندوز روی Ampere تست نشده |
-| کارت‌ها | RTX 3060 12 GB + RTX 3060 Ti 8 GB (sm_86، هر کدام ۲۸ SM، PCIe) |
-| CPU / RAM | 2x Xeon E5-2680 v4 (۲۸ هسته فیزیکی)، ۶۲ GiB - AVX2، بدون AVX-512 |
-| مدل‌های اعتبارسنجی‌شده | فقط **۲ پک**: `Qwen4-35B-A3B-NVFP4` و `Qwen3.8-Flash-Next` (IQ3_S / UD-IQ3_XXS) |
-| تست نشده | ویندوز، بیش از ۲ کارت، حالت tensor، کارت ۵۰ سری |
-
-## وضعیت در یک نگاه
+## What was tested (and what wasn't)
 
 | | |
 |---|---|
-| لود پک ۱۹.۶ GiB روی sm_86 | بله |
-| Prefill (pp128) | 268 t/s تک‌کارت، 377 t/s دو کارت (peer) |
-| Decode (conv) | 87 t/s تک‌کارت، تا 95 t/s دو کارت (Ti به‌عنوان کارت اصلی، peer) |
-| تست‌های parity کرنل‌ها | سبز (به‌جز یک تست که باینری ندارد) |
-| چند کارت | peer و split؛ tensor برای این مدل build نشده |
+| OS | **Ubuntu x86-64 only** - Windows on Ampere untested |
+| GPUs | RTX 3060 12 GB + RTX 3060 Ti 8 GB (sm_86, 28 SMs each, PCIe) |
+| CPU / RAM | 2x Xeon E5-2680 v4 (28 physical cores), 62 GiB - AVX2, no AVX-512 |
+| Validated models | only **2 packs**: `Qwen4-35B-A3B-NVFP4` and `Qwen3.8-Flash-Next` (IQ3_S / UD-IQ3_XXS) |
+| Not tested | Windows, more than 2 GPUs, tensor mode, RTX 50 series |
 
-## بنچمارک‌ها
+## Status at a glance
+
+| | |
+|---|---|
+| Loads the 19.6 GiB pack on sm_86 | yes |
+| Prefill (pp128) | 268 t/s on 1 card, 377 t/s on 2 cards (peer) |
+| Decode (conv) | 87 t/s on 1 card, up to 95 t/s on 2 cards (Ti main, peer) |
+| Kernel parity tests | green (one test has no binary) |
+| Multi-GPU | peer and split; tensor is not built for this model |
+
+## Benchmarks
 
 ![Single-stream decode](docs/img/bench-single.png)
 
 ![Serving throughput](docs/img/bench-serving.png)
 
-اعداد کامل‌تر (از `docs/ampere/BENCHMARKS_AND_USAGE.md`، اندازه‌گیری با `basalt-bench -p 128 -t conv -r 3 --seed 1`):
+More numbers (from `docs/ampere/BENCHMARKS_AND_USAGE.md`, measured with `basalt-bench -p 128 -t conv -r 3 --seed 1`):
 
-| سناریو | نتیجه |
+| Scenario | Result |
 |---|---|
-| تک‌استریم، ۲ کارت (Ti اصلی، peer) | **90 +/- 4 t/s** decode، پذیرش draft 66.6% |
-| تک‌استریم بدون speculation | 48 t/s (~۱.۹ برابر بهبود با speculative decoding) |
-| تک کارت: RTX 3060 12 GB | 78 t/s |
-| تک کارت: RTX 3060 Ti 8 GB | 67 t/s |
-| Serving، 16 اسلات @ 8192 | ~240 t/s مجموع (62.7 t/s انتها‌به‌انتها wall) |
-| Serving، 32 اسلات @ 4096 | ~253 t/s مجموع (88.6 t/s wall) |
-| ظرفیت context (درخواست ۱M توکن) | 238,080 سلول با fp16 KV، 527,616 با int8، 947,200 با q4_0 |
+| Single stream, 2 GPUs (Ti main, peer) | **90 +/- 4 t/s** decode, 66.6% draft acceptance |
+| Single stream, no speculation | 48 t/s (~1.9x from speculative decoding) |
+| Single GPU: RTX 3060 12 GB | 78 t/s |
+| Single GPU: RTX 3060 Ti 8 GB | 67 t/s |
+| Serving, 16 slots @ 8192 | ~240 t/s aggregate (62.7 t/s end-to-end wall) |
+| Serving, 32 slots @ 4096 | ~253 t/s aggregate (88.6 t/s wall) |
+| Context (1M-token request) | 238,080 cells fp16 KV, 527,616 int8, 947,200 q4_0 |
 
-نکته مهم: سرعت decode با محل قرارگیری expertها نوسان می‌کند (hit rate بین ۶۵.۹٪ تا ۹۶.۶٪ دیده شد و decode بین ۶۵ تا ۸۴ t/s روی همان دو کارت). هر عدد decode را همراه hit rate‌اش (`--decode-timing`) بخوانید.
+Important: decode speed swings with expert placement (hit rate was seen between 65.9% and 96.6%, moving decode between 65 and 84 t/s on the same two cards). Read every decode number together with its hit rate (`--decode-timing`).
 
-## Build روی Ampere
+## Build on Ampere
 
 ```bash
 cd basalt
@@ -65,28 +73,28 @@ cmake -S . -B build-sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all
 cmake --build build-sm86 -j 3 --target basalt
 ```
 
-sm_86 از قبل در فهرست آرکیتکچر پروژه است (`cmake/target_arch.cmake`) و CUDA toolkit از طریق `CUDA_HOME`/`nvcc` پیدا می‌شود. جزئیات: [`docs/building.md`](docs/building.md).
+sm_86 is already in the project's architecture list (`cmake/target_arch.cmake`), and the CUDA toolkit is found through `CUDA_HOME`/`nvcc`. Details: [`docs/building.md`](docs/building.md).
 
-## اجرا
+## Run
 
 ```bash
 export LD_LIBRARY_PATH=/usr/local/cuda-13.5/lib64
 
-# بنچمارک (fixture استاندارد decode، ۳ تکرار، seed ثابت)
+# benchmark (standard decode fixture, 3 repetitions, fixed seed)
 ./bin/basalt-bench --model models/Qwen4-35B-A3B-NVFP4.basalt -p 128 -t conv -r 3 --seed 1 \
   -- --gpu 1,0 --gpu-mode peer
 
-# سرویس (API سازگار با OpenAI روی پورت 8391)
+# server (OpenAI-compatible API on port 8391)
 CUDA_VISIBLE_DEVICES=0,1 ./bin/basalt serve --model models/Qwen4-35B-A3B-NVFP4.basalt \
   --gpu 1,0 --gpu-mode split --max-context 8192 --max-running 16 \
   --host 127.0.0.1 --port 8391
 ```
 
-انتخاب `--gpu-mode` مهم است: **peer** برای یک استریم سریع‌تر، **split** وقتی چند درخواست هم‌زمان دارید. `--max-running` تعداد اسلات‌هاست.
+The `--gpu-mode` choice matters: **peer** is fastest for one stream, **split** when several requests run at once. `--max-running` is the slot count.
 
-## استفاده از API
+## Using the API
 
-سرور API سازگار با OpenAI (و یک endpoint به سبک Anthropic) را بدون API key صحبت می‌کند. شناسه مدل همان چیزی است که `/v1/models` برمی‌گرداند:
+The server speaks the OpenAI API (and an Anthropic-style endpoint) with no API key by default. The model id is what `/v1/models` reports:
 
 ```bash
 curl -s http://127.0.0.1:8391/v1/models
@@ -97,7 +105,7 @@ curl -s http://127.0.0.1:8391/v1/chat/completions \
        "max_tokens":256,"temperature":0.6}'
 ```
 
-با کلاینت پایتون OpenAI:
+With the OpenAI Python client:
 
 ```python
 from openai import OpenAI
@@ -107,52 +115,52 @@ r = c.chat.completions.create(model="Qwen4-35B-A3B",
 print(r.choices[0].message.content)
 ```
 
-از سیستم دیگر: سرور را با `--host 0.0.0.0` بالا بیاورید و `http://<server-ip>:8391/v1` را به‌عنوان base URL بدهید.
+From another machine: start the server with `--host 0.0.0.0` and use `http://<server-ip>:8391/v1` as the base URL.
 
-## پورت چه چیزی را تغییر داده
+## What the port changed
 
-۲۷ فایل، +۱۲۷۰/−۷۴ خط؛ تا حد امکان محاسبات کرنل‌ها روی سخت‌افزاری که اجازه می‌دهد بیت‌به‌بیت با مرجع یکسان مانده است:
+27 files, +1270/-74 lines; kernel arithmetic stays bit-identical to the reference wherever the hardware allows:
 
-- **`hc_fp8_mix.cu`**: حذف گارد سراسری sm_90، حلقه cp.async به‌جای TMA، swizzle سمت staging، محدودیت occupancy و ~۱۰٪ decode بهتر.
-- **`common.cuh`**: شبیه‌سازی `mma_fp8_e4m3` زیر sm_120 با دو MMA از نوع BF16؛ PDL زیر sm_90 کامپایل نمی‌شود.
-- **`hc_fused.cu`**: اصلاح `ldmatrix`، مبدأ ردیف وزن، کپی scale، barrier و گیت compute capability؛ روی sm_86 با `BASALT_HC_AMPERE=1`.
-- **`moe_fp4.cu`**: حلقه TMA با cp.async و flag اشتراکی - parity بیت‌دقیق و ~۱۰٪ سریع‌تر (`BASALT_MOE_TMA=1` مسیر قدیمی).
-- **`gdn_window.cu`**: رفع نوشتن از طریق null pointer در مسیر split روی Ampere.
-- **`fused_gr.cu`**: dispatch پنجره‌ای FP8 برای A3B؛ خواندن وزن یک‌بار به‌ازای هر tile به‌جای هر توکن.
-- **`record_layer.cpp`**: شاخه‌های verify فقط روی sm_90+ فورک می‌شوند (رفع deadlock متناوب روی Ampere) و ثبت join event.
-- پشتیبانی: `narrow_bf16.cuh`, `pdl.hpp`, `cmake/target_arch.cmake` (افزودن sm_86).
+- **`hc_fp8_mix.cu`**: the file-wide sm_90 guard is gone, a cp.async ring replaces TMA, staging-side swizzle, occupancy bound - decode +10%.
+- **`common.cuh`**: `mma_fp8_e4m3` emulated below sm_120 with two BF16 MMAs; PDL compiled out below sm_90.
+- **`hc_fused.cu`**: `ldmatrix` fix, weight row origin, scale copy, barrier, compute-capability gate - enabled on sm_86 with `BASALT_HC_AMPERE=1`.
+- **`moe_fp4.cu`**: TMA ring replaced by a cp.async ring with a shared flag - bit-exact parity and ~10% faster (`BASALT_MOE_TMA=1` selects the old path).
+- **`gdn_window.cu`**: the split path wrote through a null pointer on Ampere; a static scratch fixes it.
+- **`fused_gr.cu`**: window FP8 dispatch for A3B; weights read once per tile instead of once per token.
+- **`record_layer.cpp`**: verify side branches fork only on sm_90+ (removes an intermittent Ampere deadlock) and the join event is recorded.
+- Support: `narrow_bf16.cuh`, `pdl.hpp`, `cmake/target_arch.cmake` (adds sm_86).
 
-شرح کامل هر تغییر: [`docs/ampere/README.md`](docs/ampere/README.md).
+Full description of every change: [`docs/ampere/README.md`](docs/ampere/README.md).
 
-## تست‌های تأییدشده کرنل
+## Verified kernel tests
 
-| تست | نتیجه |
+| Test | Result |
 |---|---|
 | `hc_fp8_mix_parity` | 0 mismatched window/token |
 | `hc8_parity` | ok |
-| `hc_fused_parity` | 0 differing window sizes، 0 stuck reads |
+| `hc_fused_parity` | 0 differing window sizes, 0 stuck reads |
 | `narrow_bf16_parity` | OK (0 failures) |
 | `prefill_hc_up_mix_test` | PASSED |
-| `prefill_fp4_test` | اجرا شد و بنچ خودش را چاپ کرد |
-| `fp8_parity` | اجرا نشد: باینری در `build-sm86` نیست |
+| `prefill_fp4_test` | ran, printed its bench |
+| `fp8_parity` | not run: no binary in `build-sm86` |
 
-## محدودیت‌های شناخته‌شده
+## Known limitations
 
-- FP8 MMA زیر sm_120 شبیه‌سازی می‌شود (دو MMA از BF16): ممکن است بیت‌های آخر با build ‏sm_90 تفاوت داشته باشد.
-- شاخه‌های کناری verify روی Ampere خاموش‌اند (همان رفع deadlock).
-- VRAM تنگ است: با مسیر serve گرم، ۵۱۱ MiB آزاد ماند.
-- سرعت decode با محل expertها نوسان دارد (hit rate را همراه عدد بخوانید).
-- استخر expert CPU سقف بعدی است؛ combine منتظر ردیف‌های لایه CPU می‌ماند.
-- `--gpu-mode tensor` برای این مدل رد می‌شود ("not built").
-- مسیرهای مخصوص sm_120 (FP8 MMA بومی، TMA، PDL) روی این جعبه اجرا نشده‌اند.
+- FP8 MMA is emulated below sm_120 (two BF16 MMAs): the last bits can differ from an sm_90 build.
+- The verify side branches are off on Ampere (the deadlock fix above).
+- VRAM is tight: 511 MiB stayed free with the serve path warm.
+- Decode speed swings with expert placement (read it with the hit rate).
+- The CPU expert pool is the next limit; combine waits for the CPU tier's rows.
+- `--gpu-mode tensor` is refused for this model ("not built").
+- The sm_120-only paths (native FP8 MMA, TMA, PDL) are not exercised on this box.
 
-## مستندات
+## Documentation
 
-- [`docs/ampere/README.md`](docs/ampere/README.md) - گزارش کامل پورت: تست‌ها، تغییرات، پلی‌بوک چند کارتی
-- [`docs/ampere/BENCHMARKS_AND_USAGE.md`](docs/ampere/BENCHMARKS_AND_USAGE.md) - بنچمارک‌ها، تنظیم knobها، ظرفیت context و اتصال API
-- [`README.upstream.md`](README.upstream.md) - صفحه اصلی پروژه Basalt (بالادستی)
-- [`docs/`](docs) - مستندات کامل موتور، پیکربندی و مدل‌ها
+- [`docs/ampere/README.md`](docs/ampere/README.md) - the full port report: tests, changes, multi-GPU playbook
+- [`docs/ampere/BENCHMARKS_AND_USAGE.md`](docs/ampere/BENCHMARKS_AND_USAGE.md) - benchmarks, knob table, context capacity, API connection
+- [`README.upstream.md`](README.upstream.md) - the upstream Basalt project page
+- [`docs/`](docs) - the complete engine, configuration and model docs
 
-## اعتبار و مجوز
+## Credits and license
 
-این کار بر پایه [Basalt](https://github.com/jesdga95/basalt) اثر Jesús Gulfo است، با مجوز MIT - فایل [`LICENSE`](LICENSE) حفظ شده است. تغییرات پورت Ampere در همین مخزن مستند شده‌اند.
+This work is based on [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo, MIT licensed - the [`LICENSE`](LICENSE) file is kept. The Ampere port changes are documented in this repository.
