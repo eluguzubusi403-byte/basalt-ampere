@@ -2,14 +2,18 @@
 
 **English** | [فارسی](README.fa.md)
 
-> Running [Basalt](https://github.com/jesdga95/basalt) - a local LLM inference engine - on NVIDIA Ampere / RTX 30 series GPUs.
+> **Basalt, rekindled for Ampere.**
+>
+> A local inference engine for large language models - now running on the **RTX 3060** and **RTX 3060 Ti**, two consumer cards that were never meant to carry a 35B model.
+>
+> 19.6 GiB of weights. 62 GiB of RAM. 90 tokens per second. No cloud.
 
 ![Platform](https://img.shields.io/badge/tested%20on-Ubuntu%20x86--64-orange)
 ![GPU](https://img.shields.io/badge/GPU-RTX%2030%20series%20(Ampere%20sm__86)-76B900?logo=nvidia&logoColor=white)
 ![Models](https://img.shields.io/badge/validated%20models-2-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-> **What this repo is:** a snapshot of the Basalt source with the Ampere (sm_86) port. Everything about the upstream project (model list, feature set) lives in [`README.upstream.md`](README.upstream.md); this page is about the port only. Full port report: [`docs/ampere/README.md`](docs/ampere/README.md).
+**What this repository is:** a source snapshot of Basalt with the Ampere (sm_86) port applied. The upstream project - its model list and full feature set - lives in [`README.upstream.md`](README.upstream.md); this page is the port's own record: what was measured, what changed, and the honest limits. Full port report: [`docs/ampere/README.md`](docs/ampere/README.md).
 
 ## Which GPUs can run it - RTX 30 and RTX 50 series?
 

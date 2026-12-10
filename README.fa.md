@@ -2,14 +2,18 @@
 
 [English](README.md) | **فارسی**
 
-> اجرای [Basalt](https://github.com/jesdga95/basalt) - موتور استنتاج LLM محلی - روی کارت‌های NVIDIA Ampere / سری RTX 30.
+> **بازالت، دوباره روشن - این بار روی Ampere.**
+>
+> موتور استنتاج محلی برای مدل‌های زبانی بزرگ؛ حالا روی **RTX 3060** و **RTX 3060 Ti** - دو کارت مصرفی که قرار نبود یک مدل ۳۵B را حمل کنند.
+>
+> ۱۹.۶ گیگابایت وزن. ۶۲ گیگابایت رم. ۹۰ توکن بر ثانیه. بدون ابر.
 
 ![Platform](https://img.shields.io/badge/tested%20on-Ubuntu%20x86--64-orange)
 ![GPU](https://img.shields.io/badge/GPU-RTX%2030%20series%20(Ampere%20sm__86)-76B900?logo=nvidia&logoColor=white)
 ![Models](https://img.shields.io/badge/validated%20models-2-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-> **این مخزن چیست:** یک snapshot از سورس Basalt به‌همراه پورت Ampere (sm_86). همه چیز درباره خود پروژه بالادستی (فهرست مدل‌ها، ویژگی‌ها) در [`README.upstream.md`](README.upstream.md) است؛ این صفحه فقط درباره‌ی همین پورت است. گزارش کامل پورت: [`docs/ampere/README.md`](docs/ampere/README.md).
+**این مخزن چیست:** یک snapshot از سورس Basalt به‌همراه پورت Ampere (sm_86). پروژه بالادستی - فهرست مدل‌ها و همه ویژگی‌ها - در [`README.upstream.md`](README.upstream.md) است؛ این صفحه سند خود پورت است: چه چیزی اندازه‌گیری شد، چه چیزی عوض شد و مرزهای صادقانه کجاست. گزارش کامل پورت: [`docs/ampere/README.md`](docs/ampere/README.md).
 
 ## روی کدام کارت‌ها اجرا می‌شود - سری ۳۰ و سری ۵۰؟
 
