@@ -90,6 +90,18 @@ The second validated pack. It is larger than the machine's RAM, so the coldest e
 
 Best on this box for Qwen3.8: `peer` with the 3060 as the main card. The 2-card gain is small next to Qwen4 because the expert feed saturates the PCIe/SSD path whatever the batch size.
 
+### Strata vs Basalt - same pack over HTTP (Qwen3.8-Flash-Next IQ3_S)
+
+A/B on the same box (RTX 3060 12 GB + RTX 3060 Ti 8 GB, 62 GiB RAM), same pack, same 8K context, both served through their OpenAI-compatible HTTP APIs. Harness: streaming chat completion, ~400-token prompt, `max_tokens=400`, 5 runs at 8K and 3 runs at 256K; medians below:
+
+| Engine | Context ceiling | Decode (median) | TTFT (median) | First-request TTFT |
+|---|---:|---:|---:|---:|
+| Strata | 8K | **45.8 t/s** | 0.18 s | 3.41 s |
+| Basalt | 8K | 37.3 t/s | 0.31 s | 3.50 s |
+| Strata | 256K | 35.3 t/s | 0.22 s | 3.45 s |
+
+At the same 8K context, Strata decodes about 23% faster than Basalt (45.8 vs 37.3 t/s), with a similar TTFT after warmup. The 256K row is the same server with a 256K context ceiling (the test prompt itself is short): raising the ceiling costs about 23% of decode speed (45.8 -> 35.3 t/s). Basalt decode varies with expert residency - a 3-run sample gave a 25.6 t/s median, the 5-run sample 37.3 t/s - so read it with that spread in mind. Both engines used both cards (Strata: Ti main, 3060 helper; Basalt: peer, 3060 main - the best mode for this pack in the matrix above).
+
 ### Concurrent agent-style requests (Qwen4-35B-A3B)
 
 Each request is an OpenBot-style agent turn: a system prompt with the team rules, two function schemas (`get_market_price`, `read_journal`) and a short trading-data task, 300 max output tokens. Server: 2 slots.
