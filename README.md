@@ -43,6 +43,7 @@ What sets Basalt apart from other local runners:
 - **Speculative decoding built in** (DFlash 2, MTP, DSpark): ~1.9x over plain decode on the measured box.
 - **KV in fp16, int8 or q4_0**: a 1M-token request fits with int8/q4_0 KV.
 - **Multi-GPU**: `peer` for the lowest single-stream latency, `split` for the best aggregate when several requests run at once.
+- **Ampere (RTX 30) port**: validated on Ubuntu x86-64 with two model packs only - Qwen4-35B-A3B and Qwen3.8-Flash-Next - see [docs/ampere](docs/ampere/README.md).
 
 ## Compared to other local inference projects
 
@@ -63,7 +64,7 @@ What sets Basalt apart from other local runners:
 
 ![Serving throughput by slots](docs/img/bench-serving.png)
 
-Measured on an RTX 3060 12 GB + RTX 3060 Ti 8 GB (Ampere, sm_86, 62 GiB RAM) with Qwen4-35B-A3B NVFP4:
+Measured on an RTX 3060 12 GB + RTX 3060 Ti 8 GB (Ampere, sm_86, 62 GiB RAM), Ubuntu, with Qwen4-35B-A3B NVFP4:
 
 | Scenario | Result |
 |---|---|
@@ -80,7 +81,8 @@ How the numbers were produced and how to rerun them: [docs/ampere/BENCHMARKS_AND
 ## Requirements
 
 - Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
-- Or an NVIDIA Ampere GPU (compute capability 8.6, e.g. **RTX 30 series**: RTX 3060 / 3060 Ti / 3080): the Ampere port runs the engine with the experts in system RAM - measured at 90 +/- 4 t/s decode on an RTX 3060 12 GB + RTX 3060 Ti 8 GB ([ampere notes](docs/ampere/README.md), [benchmarks](docs/ampere/BENCHMARKS_AND_USAGE.md)).
+- Or an NVIDIA Ampere GPU (compute capability 8.6, e.g. **RTX 30 series**): the Ampere port runs the engine with the experts in system RAM.
+  **Scope of what has actually been validated on Ampere**: Ubuntu x86-64 only, and only two model packs - **Qwen4-35B-A3B** and **Qwen3.8-Flash-Next**. Windows on Ampere has not been tested. Measured 90 +/- 4 t/s decode on an RTX 3060 12 GB + RTX 3060 Ti 8 GB ([ampere notes](docs/ampere/README.md), [benchmarks](docs/ampere/BENCHMARKS_AND_USAGE.md)).
 - Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
 - Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1), built from source ([Arm64](docs/arm64.md#windows-on-arm)).
 - CUDA 13.
