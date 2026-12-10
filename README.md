@@ -90,6 +90,26 @@ The second validated pack. It is larger than the machine's RAM, so the coldest e
 
 Best on this box for Qwen3.8: `peer` with the 3060 as the main card. The 2-card gain is small next to Qwen4 because the expert feed saturates the PCIe/SSD path whatever the batch size.
 
+### Concurrent agent-style requests (Qwen4-35B-A3B)
+
+Each request is an OpenBot-style agent turn: a system prompt with the team rules, two function schemas (`get_market_price`, `read_journal`) and a short trading-data task, 300 max output tokens. Server: 2 slots.
+
+| Concurrent requests | Output tokens | Wall | Aggregate |
+|---:|---:|---:|---:|
+| 2 | 410 | 8.5 s | **48.5 t/s** |
+| 4 | 746 | 20.3 s | 36.7 t/s |
+| 5 | 1010 | 24.3 s | 41.6 t/s |
+
+Two requests are the sweet spot: both run in parallel, everything else queues. Tool calls were emitted by every response in these runs.
+
+The same 2-request test on a single card (8K context):
+
+| Configuration | Wall | Aggregate |
+|---|---:|---:|
+| 2 GPUs (split, 64K) | 8.5 s | **48.5 t/s** |
+| RTX 3060 12 GB alone | 37.7 s | 10.9 t/s |
+| RTX 3060 Ti 8 GB alone | 35.8 s | 11.5 t/s |
+
 ## Build on Ampere
 
 ```bash
