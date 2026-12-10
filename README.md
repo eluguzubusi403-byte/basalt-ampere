@@ -1,4 +1,4 @@
-# Basalt Ampere (sm_86) port
+# Basalt Ampere (RTX 30 series, sm_86) port
 
 **English** | [فارسی](README.fa.md)
 
@@ -68,6 +68,22 @@ More numbers (from `docs/ampere/BENCHMARKS_AND_USAGE.md`, measured with `basalt-
 | Context (1M-token request) | 238,080 cells fp16 KV, 527,616 int8, 947,200 q4_0 |
 
 Important: decode speed swings with expert placement (hit rate was seen between 65.9% and 96.6%, moving decode between 65 and 84 t/s on the same two cards). Read every decode number together with its hit rate (`--decode-timing`).
+
+### Qwen3.8-Flash-Next (IQ3_S, 86.8 GB - the streaming case)
+
+The second validated pack. It is larger than the machine's RAM, so the coldest experts stay in the file and stream during decode - this is the streaming case, not the Qwen4 one. `basalt-bench -p 128 -t conv -r 3 --seed 1`:
+
+| Mode | pp128 (t/s) | conv decode (t/s) |
+|---|---:|---:|
+| 1 card - RTX 3060 12 GB | 110 +/- 3 | 34 +/- 0 |
+| 1 card - RTX 3060 Ti 8 GB | 80 +/- 2 | 29 +/- 0 |
+| 2 cards - 3060 main, peer | **115 +/- 4** | **38 +/- 0** |
+| 2 cards - 3060 main, split | 77 +/- 2 | 34 +/- 0 |
+| 2 cards - Ti main, peer | 99 +/- 3 | 37 +/- 0 |
+| 2 cards - Ti main, split | 78 +/- 3 | 34 +/- 0 |
+| 2 cards - tensor | refused ("not built") | - |
+
+Best on this box for Qwen3.8: `peer` with the 3060 as the main card. The 2-card gain is small next to Qwen4 because the expert feed saturates the PCIe/SSD path whatever the batch size.
 
 ## Build on Ampere
 
