@@ -29,14 +29,19 @@
 - The same `.basalt` model packs work on both generations (NVFP4 is native on Blackwell).
 - Honest caveat: the port has **not** been tested on a 50-series card (the test box is a 3060 + 3060 Ti), and Windows on Ampere is untested. Build for the architecture of the machine you run on (sm_86 or sm_120).
 
-## What was tested (and what wasn't)
+## Technical specifications
 
 | | |
 |---|---|
+| GPUs | NVIDIA GeForce **RTX 3060 12 GB** + **RTX 3060 Ti 8 GB** - Ampere, sm_86, 28 SMs each |
+| PCIe | **Gen3 x16** (measured host-to-device bandwidth 11.0 GB/s) |
+| CPU | 2x Intel Xeon E5-2680 v4 - 28 physical cores / 56 threads, AVX2, no AVX-512 |
+| RAM | **62 GiB** - smaller than the 86.8 GB Qwen3.8 pack, so that model streams experts from disk |
+| Storage | NVMe SSD, ~2.4 GB/s measured read |
 | OS | **Ubuntu x86-64 only** - Windows on Ampere untested |
-| GPUs | RTX 3060 12 GB + RTX 3060 Ti 8 GB (sm_86, 28 SMs each, PCIe) |
-| CPU / RAM | 2x Xeon E5-2680 v4 (28 physical cores), 62 GiB - AVX2, no AVX-512 |
-| Validated models | only **2 packs**: `Qwen4-35B-A3B-NVFP4` and `Qwen3.8-Flash-Next` (IQ3_S / UD-IQ3_XXS) |
+| CUDA | 13.5 toolkit (`/usr/local/cuda-13.5`) |
+| GPU power limit | 170 W |
+| Validated model packs | `Qwen4-35B-A3B-NVFP4` (34.4 GB) and `Qwen3.8-Flash-Next` (`IQ3_S` 86.8 GB / `UD-IQ3_XXS` 87.6 GB) |
 | Not tested | Windows, more than 2 GPUs, tensor mode, RTX 50 series |
 
 ## Status at a glance
