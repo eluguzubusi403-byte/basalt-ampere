@@ -1,30 +1,14 @@
 // src/models/inkling2/pack.cpp - reads the Inkling 2 pack's meta section.
 #include "models/inkling2/pack.hpp"
 
+#include "basalt/model/pack_json.hpp"
+
+#include <algorithm>
 #include <sstream>
 
 namespace basalt::models::inkling2 {
-namespace {
-
 using core::Json;
-
-double num_or(const Json* j, double d) { return j && j->is_number() ? j->num() : d; }
-
-std::vector<bool> bools(const Json* j) {
-    std::vector<bool> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back(x.is_number() ? x.num() != 0 : x.b);
-    return v;
-}
-
-std::vector<int> ints(const Json* j) {
-    std::vector<int> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back((int) x.num());
-    return v;
-}
-
-}  // namespace
+using namespace basalt::model::pack_json;
 
 std::vector<Visit> loop_visits(int layers, int start, int end, int passes) {
     std::vector<Visit> v;
@@ -33,6 +17,12 @@ std::vector<Visit> loop_visits(int layers, int start, int end, int passes) {
         for (int l = start; l < end; ++l) v.push_back({l, p, p == 0 ? l : layers + (p - 1) * (end - start) + (l - start)});
     for (int l = end; l < layers; ++l) v.push_back({l, 0, l});
     return v;
+}
+
+void add_weak_coda(Geometry& g) {
+    int slot = 0;
+    for (const Visit& v : g.visits) slot = std::max(slot, v.slot + 1);
+    for (int l = g.loop_end; l < g.n_layers; ++l) g.visits.push_back({l, 0, slot++, true});
 }
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {

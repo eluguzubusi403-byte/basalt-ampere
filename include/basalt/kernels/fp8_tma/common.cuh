@@ -6,7 +6,6 @@
 #pragma once
 
 #include "basalt/log.hpp"
-#include "basalt/kernels/narrow_bf16.cuh"
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -118,10 +117,8 @@ __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float&
 // On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
 // UE8M0 0x7f is exactly 1: preserve the raw E4M3 dot product and keep the callers'
 // existing row scales in FP32 after the MMA. No operand repacking is needed.
-template <bool Bits = false>
 __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                              unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     constexpr unsigned kUnitScale8 = 0x7Fu;
     constexpr unsigned short kScaleBlockId = 0;
     constexpr unsigned short kScaleThreadId = 0;
@@ -132,20 +129,6 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(kUnitScale8), "h"(kScaleBlockId),
                    "h"(kScaleThreadId), "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId));
-#else
-    // no FP8 tensor cores below sm_120: E4M3 -> bf16 (exact) and two BF16 mmas over k 0-15 / 16-31. The k order is
-    // relabeled alike in A and B so each thread's own four E4M3 bytes fill one BF16 mma's slots; the products pair
-    // the same source values, so the sums are the 8-bit mma's.
-    const auto pair = [](unsigned w, int by) {
-        const unsigned v = (w >> (8 * by)) & 0xffffu;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
-        if constexpr (Bits) return e4m3x2_bf16x2_bits(v);   // the bit route only where the emulation exists
-#endif
-        return e4m3x2_bf16x2(v);
-    };
-    mma_bf16(c0, c1, c2, c3, pair(a0, 0), pair(a1, 0), pair(a0, 2), pair(a1, 2), pair(b0, 0), pair(b0, 2));
-    mma_bf16(c0, c1, c2, c3, pair(a2, 0), pair(a3, 0), pair(a2, 2), pair(a3, 2), pair(b1, 0), pair(b1, 2));
-#endif
 }
 
 // ---- pipeline -----------------------------------------------------------------------------------------------------
@@ -223,10 +206,7 @@ __device__ __forceinline__ void cta_fence_reads_before_refill() {
 }
 
 __device__ __forceinline__ void cta_mbarrier_fence_init() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
-#endif
-    // below sm_90 the following __syncthreads is what publishes the initialization
 }
 
 // The caller owns tensor-map geometry, shared layout, and mbarrier transaction accounting.
@@ -376,18 +356,10 @@ template <class... KernelArgs, class... CallArgs>
 
 // Every producer CTA must call this at least once or exit. This enables dependent scheduling but does not make
 // producer writes visible to the consumer.
-__device__ __forceinline__ void trigger_dependents() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaTriggerProgrammaticLaunchCompletion();
-#endif
-}
+__device__ __forceinline__ void trigger_dependents() { cudaTriggerProgrammaticLaunchCompletion(); }
 
 // Call on every consumer control path before its first access to producer-dependent data.
-__device__ __forceinline__ void wait_for_dependencies() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaGridDependencySynchronize();
-#endif
-}
+__device__ __forceinline__ void wait_for_dependencies() { cudaGridDependencySynchronize(); }
 
 // ---- host launch helpers ------------------------------------------------------------------------------------------
 

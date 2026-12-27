@@ -2,12 +2,12 @@
 // `Prefill::bytes_needed` counts every buffer `init` carves, and the attention half's, the MoE half's and the
 // hyper-connection rows' scratch share one region sized as the largest of them; `Prefill::layout_fits` carves the
 // same sequence over a region of exactly that count and fails when a buffer or an aliased set overruns it.  Swept over
-// chunk sizes around every threshold (the FP4 minimum, the streamed walk, the largest chunk), with and without an
+// chunk sizes around every threshold (the streamed walk's minimum, the largest chunk), with and without an
 // expert source, a resident and a streamed KV, the ring depths, and BF16 or 8-bit hyper-connection matrices;
 // `layout_fits` also fails when the hc read that sums the MoE combine writes over the combine's inputs.  The expert
-// layout is process-wide, so the layout is the argument: nvfp4 (every layer NVFP4 with a tail: the FP4 path), mixed
-// (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1) and q2 (no native layout, as in the IQ and Q2_0 packs).  Needs a
-// CUDA device for the MMQ plan (exit 77 without).
+// layout is process-wide, so the layout is the argument: nvfp4 (every layer NVFP4 with a scale tail: MMQ's nvfp4
+// loader), mixed (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1) and q2 (no native layout, as in the IQ and Q2_0
+// packs).  Needs a CUDA device for the MMQ plan (exit 77 without).
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -99,19 +99,6 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-            }
-        }
-        if (mode == "nvfp4") {
-            Prefill::set_ring_depth(384);
-            Prefill::set_stream_all_min(1024);
-            const uint64_t b1024 = Prefill::bytes_needed(g, ss, 18688);
-            Prefill::set_stream_all_min(6144);
-            const uint64_t b6144 = Prefill::bytes_needed(g, ss, 18688);
-            ++cases;
-            if (b6144 != b1024) {
-                ++fails;
-                std::printf("  FAIL nvfp4 fp4_fused bytes_needed depends on stream_min: %llu (6144) vs %llu (1024)\n",
-                            (unsigned long long) b6144, (unsigned long long) b1024);
             }
         }
         ss.qsa_states = nullptr;

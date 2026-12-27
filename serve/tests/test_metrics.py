@@ -19,7 +19,8 @@ from serve.util.logbuf import LogBuffer
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.handler import serve
-from serve.service import RATE_SAMPLES, REQUESTS_SHOWN, Service
+from serve.service_core import RATE_SAMPLES, REQUESTS_SHOWN
+from serve.service import Service
 from serve.util.text import ByteTokenizer
 from serve.engine.vision import gpus_in_play
 from serve.util.telemetry import GPU_KEYS, Telemetry
@@ -46,8 +47,9 @@ class Http(unittest.TestCase):
     def setUp(self):
         tok = ByteTokenizer()
         self.engine = Clocked(tok, "Thought.</think>\n\nHello.", max_context=16384)
-        self.engine.info = {"version": "1.2.3", "kv": "fp8", "expert_slots": 100}
+        self.engine.info = {"kv": "fp8", "expert_slots": 100}
         self.svc = Service(self.engine, tok, ChatTemplate.from_file(TEMPLATE))
+        self.svc.build = {"version": "1.2.3", "commit": "4503d9a78a"}     # the binary's --version, read once at start
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -76,17 +78,19 @@ class Http(unittest.TestCase):
         code, m = self.call("/metrics")
         self.assertEqual(code, 200)
         self.assertEqual(set(m), {"engine", "live", "requests", "best", "totals", "conversation", "experts_map", "hardware", "hardware_static",
-                                 "history", "gaps", "models", "swap"})
+                                 "history", "gaps", "models", "swap", "started", "build"})
+        self.assertEqual(m["build"], {"version": "1.2.3", "commit": "4503d9a78a"})
+        self.assertEqual(m["started"], int(self.svc.started_at))
         self.assertEqual(m["best"], {})
         self.assertEqual((m["engine"]["model"], m["engine"]["max_context"]), (self.svc.model, 16384))
-        self.assertEqual((m["engine"]["version"], m["engine"]["kv"], m["engine"]["expert_slots"]), ("1.2.3", "fp8", 100))
+        self.assertEqual((m["engine"]["kv"], m["engine"]["expert_slots"]), ("fp8", 100))
         self.assertEqual(set(m["live"]), {"state", "load", "queued", "slots", "queue", "prompt_tokens", "generated", "elapsed_s",
-                                          "tok_s", "phase", "prefill_tok_s_mean"})
+                                          "tok_s", "phase", "prefill_tok_s_mean", "kv", "preempted"})
         self.assertEqual(m["live"]["queue"], [])
         self.assertEqual((m["live"]["state"], m["live"]["queued"]), ("idle", 0))
         self.assertEqual(m["requests"], [])
-        self.assertEqual(set(m["hardware"]), {"gpus", "cpu", "ram_used", "ram_total", "disk_read_mb", "disk_hist", "cpu_ccd",
-                                              "ram_parts"})
+        self.assertEqual(set(m["hardware"]), {"gpus", "cpu", "ram_used", "ram_total", "swap_used", "swap_total", "cpu_temp",
+                                              "ram_temp", "disk_read_mb", "disk_hist", "cpu_ccd", "ram_parts"})
         self.assertIsInstance(m["hardware"]["gpus"], list)
         self.assertEqual(set(m["hardware_static"]), {"gpus", "cpu_name", "cores", "threads", "driver", "cuda"})
         self.assertEqual(set(m["history"]), {"tok_s", "prefill_tok_s_mean", "slot_tok_s", "gpus"})
@@ -105,19 +109,32 @@ class Http(unittest.TestCase):
         self.engine.info = {"gpu_weight_bytes": 19756849562, "host_weight_bytes": 0, "host_embedding_bytes": 2576980378, "host_vision_bytes": 900000000, "spill_experts": 0, "spill_total": 0, "spill_bytes": 0}
         e = self.call("/metrics")[1]["engine"]
         self.assertEqual((e["host_weight_bytes"], e["host_embedding_bytes"], e["expert_total"], e["spill"]), (0, 2576980378, 0, None))
-        js = (TEMPLATE.parent / "web/app.js").read_text(encoding="utf-8")
+        js = "\n".join((TEMPLATE.parent / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
+        en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("num(eng.host_weight_bytes)", js)          # the page tells a dense model by the field only it reports
         self.assertIn("function drawWeights", js)
         self.assertEqual(self.call("/metrics")[1]["engine"]["host_vision_bytes"], 900000000)
         self.assertEqual(self.call("/metrics")[1]["engine"]["gpu_weight_bytes"], 19756849562)
         self.assertIn("eng.gpu_weight_bytes", js)                # the VRAM segment of the Weights bar
-        self.assertIn('"On the GPU"', js)
+        self.assertIn('"On the GPU"', en)
         self.assertNotIn("Vision encoder in RAM", js)
 
     def test_the_experts_card_reads_the_engine_when_there_is_no_ledger(self):
-        js = (TEMPLATE.parent / "web/app.js").read_text(encoding="utf-8")
+        js = "\n".join((TEMPLATE.parent / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
+        en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("eng.expert_slots >= eng.expert_total", js)
-        self.assertIn("All in VRAM", js)
+        self.assertIn("All in VRAM", en)
+
+    def test_prefill_tok_s_mean_drops_to_zero_when_live_req_starts_decoding(self):
+        self.engine.prefill_tok_s_mean = 8544.7
+        self.svc.status.update(busy=True, first_token=None)
+        self.svc.live_reqs[1] = ({"busy": True, "first_token": None}, None)
+        self.assertEqual(self.svc._prefill_tok_s_mean(), 8544.7)
+        # Streaming/parallel path sets first_token on live_reqs[rid], leaving outer status.first_token None
+        self.svc.live_reqs[1] = ({"busy": True, "first_token": 123.4}, None)
+        self.assertEqual(self.svc._prefill_tok_s_mean(), 0.0)
+        self.svc.live_reqs.clear()
+        self.svc.status.update(busy=False, first_token=None)
 
     def test_the_context_stays_through_a_restart(self):
         self.engine.max_context, self.engine.known_ctx = 0, 16384    # a start under way: no READY yet
@@ -137,7 +154,8 @@ class Http(unittest.TestCase):
         self.assertEqual([r["path"] for r in rows], paths[::-1])
         self.assertEqual(set(rows[0]), {"id", "path", "slot", "time", "duration_s", "finish", "prompt_tokens", "reused",
                                         "output_tokens", "decode_tok_s", "prompt_ms", "hit_rate",
-                                        "pcie_share", "ssd_share", "drafts_offered", "drafts_accepted", "ttft_s", "draft_len"})
+                                        "pcie_share", "ssd_share", "drafts_offered", "drafts_accepted", "ttft_s", "draft_len",
+                                        "reasoning_tokens"})
         self.assertEqual((rows[0]["reused"], rows[0]["hit_rate"], rows[0]["drafts_accepted"]), (3, 0.9, 2))
         self.assertEqual(rows[0]["slot"], 0)
         self.assertGreaterEqual(rows[0]["ttft_s"], 0)
@@ -198,6 +216,18 @@ class Http(unittest.TestCase):
     def test_the_removed_endpoints_are_gone(self):
         for path in ("/api/requests", "/settings", "/config", "/mcp"):
             self.assertEqual(self.call(path)[0], 404, path)
+
+    def test_both_urls_serve_the_one_shell(self):
+        pages = {}
+        for path in ("/", "/?x=1", "/api-monitor", "/api-monitor/", "/api-monitor?id=1", "/#tab=logs"):
+            with urllib.request.urlopen(self.base + path, timeout=10) as r:
+                self.assertEqual(r.status, 200, path)
+                self.assertTrue(r.headers["Content-Type"].startswith("text/html"), path)
+                pages[path] = r.read()
+        self.assertEqual(len(set(pages.values())), 1)        # one document, whichever URL
+        body = pages["/"]
+        for part in (b"web/app.js", b"web/monitor.js", b"web/shell.js", b'id="view-console"', b'id="view-requests"'):
+            self.assertIn(part, body)
 
     def test_api_monitor_shell_and_empty_trace(self):
         with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:
@@ -457,8 +487,8 @@ class PerGpu(unittest.TestCase):
         self.assertEqual((snap["static"]["driver"], snap["static"]["cuda"]), ("610.57.04", "13.3"))
         self.assertEqual(set(snap["static"]), {"gpus", "cpu_name", "cores", "threads", "driver", "cuda"})
         self.assertEqual(set(snap["history"]), {"tok_s", "prefill_tok_s_mean", "slot_tok_s", "gpus"})
-        self.assertEqual(set(snap["now"]), {"gpus", "cpu", "cpu_cores", "ram_used", "ram_total", "ram_cached", "disk_read_mb",
-                                            "disk_hist"})
+        self.assertEqual(set(snap["now"]), {"gpus", "cpu", "cpu_cores", "ram_used", "ram_total", "ram_cached", "swap_used",
+                                            "swap_total", "cpu_temp", "ram_temp", "disk_read_mb", "disk_hist"})
 
     def test_history_keeps_the_speeds_slots_and_cards(self):
         tel = self.sampler(extra=lambda: {"tok_s": 12.3456, "prefill_tok_s_mean": None, "tok_s_mean": 9,
@@ -632,6 +662,74 @@ class PerGpu(unittest.TestCase):
             self.assertEqual(fb.ram(), (600 * 1024, 1000 * 1024))
         self.assertEqual([p for p, _ in opened], ["/proc/cpuinfo", "/proc/stat", "/proc/meminfo"])
         self.assertTrue(all(fp.closed for _, fp in opened))
+
+
+class HostTemps(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def chip(self, n, name, temps, labels=None):
+        d = self.root / f"hwmon{n}"
+        d.mkdir()
+        (d / "name").write_text(name + "\n")
+        for i, v in temps.items():
+            (d / f"temp{i}_input").write_text(v if isinstance(v, str) else f"{v}\n")
+        for i, label in (labels or {}).items():
+            (d / f"temp{i}_label").write_text(label + "\n")
+        return d
+
+    def sample(self):
+        tel = Telemetry(gpu_indices=[], gpu_factory=FakeGpu, hwmon_root=str(self.root))
+        self.addCleanup(tel.stop)
+        return tel.sample()
+
+    def test_cpu_temp_is_the_package_sensor(self):
+        self.chip(0, "nvme", {1: 30000})
+        self.chip(1, "coretemp", {1: 78000, 2: 91000, 3: 70000},
+                  {1: "Package id 0", 2: "Core 0", 3: "Core 1"})
+        s = self.sample()
+        self.assertEqual(s["cpu_temp"], 78.0)
+        self.assertIsNone(s["ram_temp"])
+
+    def test_cpu_temp_without_a_package_label_is_the_hottest_input(self):
+        self.chip(0, "coretemp", {1: 61500, 2: 64250, 3: 59000}, {1: "Core 0", 2: "Core 1", 3: "Core 2"})
+        self.assertEqual(self.sample()["cpu_temp"], 64.25)
+
+    def test_ram_temp_is_the_hottest_dimm(self):
+        for n, v in enumerate((41250, 44000, 43500, 39000)):
+            self.chip(n, "spd5118", {1: v})
+        s = self.sample()
+        self.assertEqual(s["ram_temp"], 44.0)
+        self.assertIsNone(s["cpu_temp"])
+
+    def test_missing_unreadable_or_garbage_sensors_are_none(self):
+        s = self.sample()
+        self.assertEqual((s["cpu_temp"], s["ram_temp"]), (None, None))
+        self.chip(0, "coretemp", {1: "hot\n"}, {1: "Package id 0"})
+        self.chip(1, "spd5118", {1: ""})
+        self.chip(2, "spd5118", {1: 40000})
+        (self.root / "hwmon2" / "temp1_input").unlink()
+        (self.root / "hwmon2" / "temp1_input").mkdir()
+        s = self.sample()
+        self.assertEqual((s["cpu_temp"], s["ram_temp"]), (None, None))
+        self.assertEqual(set(s), {"gpus", "cpu", "cpu_cores", "ram_used", "ram_total", "ram_cached", "swap_used", "swap_total",
+                                  "cpu_temp", "ram_temp", "disk_read_mb"})
+
+    def test_a_missing_root_is_none(self):
+        self.root = self.root / "absent"
+        s = self.sample()
+        self.assertEqual((s["cpu_temp"], s["ram_temp"]), (None, None))
+
+    def test_a_sensor_failing_later_does_not_drop_the_figure_for_good(self):
+        d = self.chip(0, "coretemp", {1: 50000}, {1: "Package id 0"})
+        tel = Telemetry(gpu_indices=[], gpu_factory=FakeGpu, hwmon_root=str(self.root))
+        self.addCleanup(tel.stop)
+        (d / "temp1_input").write_text("garbage")
+        self.assertIsNone(tel.sample()["cpu_temp"])
+        (d / "temp1_input").write_text("52000")
+        self.assertEqual(tel.sample()["cpu_temp"], 52.0)
 
 
 class EngineStderr(unittest.TestCase):

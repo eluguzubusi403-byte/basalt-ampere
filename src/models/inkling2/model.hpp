@@ -15,6 +15,7 @@
 #include "basalt/model/split_hooks.hpp"
 #include "models/inkling2/dspark.hpp"   // DSPARK HOOK
 #include "models/inkling2/pack.hpp"
+#include "models/inkling2/qsa.hpp"
 #include "models/inkling2/spill.hpp"
 #include "models/inkling2/vision_encoder.hpp"   // [vision]
 #include "models/inkling2/wide_chunk.hpp"
@@ -81,7 +82,7 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const uint8_t* head() const { return head_; }              ///< Q8_0 [n_vocab][n_embd]
-    const uint16_t* embedding() const { return embd_dev_; }    ///< BF16 [n_vocab][n_embd], mapped host memory
+    const uint16_t* embedding() const { return embd_dev_; }    ///< BF16 [n_vocab][n_embd], mapped host memory or VRAM fallback
     const float* embed_norm() const { return embed_norm_; }
     const float* output_norm() const { return output_norm_; }
     const float* output_query() const { return output_query_; }
@@ -110,9 +111,11 @@ public:
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests
     /// and windows, so nothing reads the experts while it holds their memory (lend_room).
     ImageEncoder& encoder() const { return vis_; }
-    /// What the sessions share (session.cpp's Shared): made by the first, gone with the last.
+    /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
     const DsparkWeights* dspark() const { return dspark_.get(); }   // DSPARK HOOK: null without a drafter or with --spec 1
+    /// The QSA indexer (--qsa-indexer): off without one.
+    const QsaIndexer& qsa() const { return qsa_; }
     /// Whether expert e of layer l is on the card (every one, unless the context asked for made some spill to RAM), a
     /// loaned copy aside.
     bool on_card(int l, int e) const {
@@ -181,11 +184,13 @@ public:
     bool spare_given() const { return spare_ != 0; }
     /// The card's free bytes as placement counts them: read when the copies are first placed, at a VRAM resize and at a
     /// wake, and moved by every map and release of the copies and the sessions' caches (account). What else allocates
-    /// (kernels, graphs) is left to the spare and the late room. Placement reads this, never a fresh query, so it follows
-    /// the requests alone unless a map lacks the memory: then it reads the card again and a warning says so.
+    /// (kernels, graphs) is left to the spare and the late room. Placement follows the count; before a grow or a promote,
+    /// clamp_room lowers it to the card's free bytes when other allocations took more (a warning says so), since an
+    /// oversubscribed map can succeed by paging instead of failing.
     uint64_t room() const { return room_ > 0 ? (uint64_t) room_ : 0; }
     void account(int64_t mapped) { room_ -= mapped; }
     void sync_room();
+    void clamp_room();
     /// Once a model, at the sessions' prepare after loading: what the server took on the card since (its checkpoint spare),
     /// before any request, comes into the count. The count reads the card again and copies go back until the card's spare is
     /// free, as at startup; an asked --vram-reserve-mib is checked against what is free then. Calls after a success change
@@ -274,14 +279,18 @@ public:
     bool give_room(uint64_t bytes) noexcept;
 
 private:
-    /// true when the pack carries the fused projections in BF16 (converter --trunk bf16)
-    bool pack_trunk_bf16() const;
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
                  float* dst = nullptr);
     uint16_t* small_bf16(const std::string& name, uint64_t values, core::LoadPlan& reads, int file, std::string& err,
                          uint16_t* dst = nullptr);
     /// Every layer's experts, the ones `spill_` sends to RAM there; their bytes on the card into `experts`.
     model::Result load_experts(core::LoadPlan& reads, int file, uint64_t& experts);
+    /// Unmaps and releases every expert range, last first; false on a CUDA failure, the steps already done recorded so a
+    /// later call resumes there.
+    bool release_expert_ranges();
+    /// Frees one expert placement (the buffers from `first_buffer` on, the ranges, the staging and the RAM copies) so
+    /// a start can place the experts again; dense weights and the drafter stay.
+    model::Result discard_start_experts(size_t first_buffer);
     /// Two cards (gpu-mode split): the layer split's cut by the shares (SplitHooks: split_spec and split_place below).
     model::Result plan_cards(const model::LoadRequest& req);
     // gpu-mode peer (PeerHooks): one second card holding spilled experts
@@ -318,6 +327,7 @@ private:
     std::recursive_mutex placement_mu_;
     mutable ImageEncoder vis_;   // [vision]
     std::unique_ptr<DsparkWeights> dspark_;   // DSPARK HOOK
+    QsaIndexer qsa_;
     std::weak_ptr<void> shared_;
     // each layer's experts in a reserved range with its own backing (a spilled layer's RAM slots over the staging they share,
     // spill.hpp; without virtual memory management a layer that keeps every expert has a plain allocation), the RAM copies
@@ -325,6 +335,7 @@ private:
         uint8_t* va = nullptr;
         uint64_t bytes = 0, own = 0;
         unsigned long long handle = 0;   ///< the own backing; 0 while lent (lend_room)
+        bool own_unmapped = false, tail_unmapped = false;   ///< cleanup steps done (release_expert_ranges)
     };
     SpillPlan spill_;
     std::vector<Range> ranges_;
@@ -431,12 +442,38 @@ std::unique_ptr<model::ModelSession> make_session(InklingModel& model, std::stri
 /// The device bytes a session holds of its own for `context` positions in the selected KV cache format, its drafter aside,
 /// on card `card` of a split at `cut` (0: one card, every visit): the sliding-window visits' rings and its fixed buffers.
 uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4 = false, int cut = 0, int card = 0);
+/// What of session_bytes is a fixed region of the KV pool on card `card`: the window caches and the convolution rings.
+uint64_t session_ring_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4, int cut, int card);
 /// The KV pool bytes of card `card` the full visits' caches of one session take at `positions` positions, the drafter aside,
 /// each cache's allocation granules of `gran` bytes counted whole.
 uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut = 0, int card = 0);
+/// A session's QSA state: each indexed visit's block keys and ring, and the projections of a call (overcounted per visit).
+uint64_t qsa_session_bytes(const QsaIndexer& q, int64_t context);
+/// The same for `visits` indexed visits.
+uint64_t qsa_session_bytes(size_t visits, int64_t context);
+/// The KV floor (--kv-pool full|N) on card `card` of a run cut at `cut` (core::KvFloorShape) from the pack and the flags
+/// alone, the one the start holds and --gpu-plan lays out: a conversation maps its full visits' cells (pool_bytes) and its
+/// rings (the drafter's stay elastic: not pages of the floor). The floor is held last on its card.
+core::KvFloorShape kv_floor_shape(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut, int card,
+                                  int slots, const std::string& label);
+/// One card's room for a floor is what spilling its experts frees beside the slots, not a fixed figure: `fits(count)` says
+/// whether a floor of that many tokens starts. The largest count (at most every slot at the whole context) that does, -1
+/// when not even no floor does; and the start's refusal of `floor` naming it (core::kv_floor_refusal, its room the bytes of
+/// that count).
+template <class Fits>
+int64_t floor_fit(const core::KvFloorShape& shape, Fits&& fits) {
+    int64_t lo = -1, hi = (int64_t) shape.plan.slots * shape.plan.context;
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo + 1) / 2;
+        if (fits(std::max<int64_t>(mid, 0))) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+std::string floor_fit_refusal(int64_t floor, const core::KvFloorShape& shape, int64_t fit);
 /// The device bytes every session shares once on a card: the forward's scratch, the prompt path, the drafter's tap (the
 /// first card's) and, on the card that draws (`head`), the sampler's list for a request without a top-k limit. The
 /// batch-width part of the scratch follows `sessions`, the rows one window of the run can hold (plan_charge.hpp).
-uint64_t shared_bytes(const Geometry& g, bool drafter, bool head, int sessions);
+uint64_t shared_bytes(const Geometry& g, bool drafter, bool head, int sessions, bool loopcd = false);
 
 }  // namespace basalt::models::inkling2

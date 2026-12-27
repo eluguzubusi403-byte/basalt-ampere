@@ -1,13 +1,16 @@
 // tests/models/qwen4exp/kernels/hc_fp8_mix_parity.cpp - the FP8 hyper-connection read (hc_fp8_mix_read) at its 2048-wide
 // shape on random E4M3 copies: every token's outputs (R_out, mixed, inject_out) have the same bits at every window
-// width 1..8 as in a window of its own, with the block output given as a row and as the routed experts' parts.  Prints
-// a checksum of all outputs, so two builds compare by it.
+// width 1..20 as in a window of its own, with the block output given as a row and as the routed experts' parts.  Prints
+// a checksum of all outputs, so two builds compare by it.  The widest window is also checked against a double-precision
+// CPU reference.
 //
 //     build/hc_fp8_mix_parity
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -17,7 +20,7 @@
 namespace K = basalt::kernels;
 
 namespace {
-constexpr int H = 2048, S = 4, KT = H * S, R = 256, TM = 8, CK = 3;
+constexpr int H = 2048, S = 4, KT = H * S, R = 256, TM = 20, CK = 3;   // TM: more than one 8-token tile
 
 template <class V>
 V* upload(const std::vector<V>& v) {
@@ -36,6 +39,19 @@ uint16_t bf16(float x) {
 struct Out {
     std::vector<float> r, mixed, inj;
 };
+
+double e4m3(uint8_t c) {
+    const int e = (c >> 3) & 15, m = c & 7;
+    const double v = e == 0 ? m * std::ldexp(1.0, -9) : (8 + m) * std::ldexp(1.0, e - 10);
+    return c & 0x80 ? -v : v;
+}
+float bff(uint16_t h) {
+    const uint32_t u = (uint32_t) h << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+double sig(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 }  // namespace
 
 int main() {
@@ -125,10 +141,77 @@ int main() {
             sum = (sum ^ u) * 1099511628211ull;
         }
     };
+    // the CPU reference in double: hc_fused.hpp's operations on the decoded copies
+    auto reference = [&](int mode, bool inject) {
+        Out o;
+        o.r.resize((size_t) TM * KT);
+        o.mixed.resize((size_t) TM * H);
+        o.inj.resize((size_t) TM * S);
+        std::vector<double> xn(KT), lo(R);
+        for (int t = 0; t < TM; ++t) {
+            for (int c = 0; c < S; ++c) {
+                const double gate = mode ? 2.0 * sig(inj[(size_t) t * S + c] / 4.0) : 0.0;
+                double ss = 0;
+                for (int d = 0; d < H; ++d) {
+                    double b = 0;
+                    if (mode == 1) b = bo[(size_t) t * H + d];
+                    if (mode == 2) {
+                        for (int j = 0; j < CK; ++j) b += (double) parts[((size_t) t * CK + j) * H + d] * cw[(size_t) t * CK + j];
+                        b += sh[(size_t) t * H + d];
+                    }
+                    const double x = Rin[(size_t) t * KT + c * H + d] + b * gate;
+                    o.r[(size_t) t * KT + c * H + d] = (float) x;
+                    xn[(size_t) c * H + d] = x;
+                    ss += x * x;
+                }
+                const double rs = 1.0 / std::sqrt(ss / H + 1e-6);
+                for (int d = 0; d < H; ++d) xn[(size_t) c * H + d] *= rs * gain[(size_t) c * H + d];
+            }
+            for (int k = 0; k < R; ++k) {
+                double s = 0;
+                for (int j = 0; j < KT; ++j) s += e4m3(dc[(size_t) k * KT + j]) * xn[j];
+                const double x = s * bff(ds[k]) / 4.0;
+                lo[k] = x * sig(x);
+            }
+            for (int c = 0; inject && c < S; ++c) {
+                double s = 0;
+                for (int j = 0; j < KT; ++j) s += (double) bff(wi[(size_t) c * KT + j]) * xn[j];
+                o.inj[(size_t) t * S + c] = (float) s;
+            }
+            for (int d = 0; d < H; ++d) {
+                double m = 0;
+                for (int c = 0; c < S; ++c) {
+                    const size_t row = (size_t) c * H + d;
+                    double s = 0;
+                    for (int k = 0; k < R; ++k) s += e4m3(uc[row * R + k]) * lo[k];
+                    m += xn[row] * sig(s * bff(us[row]));
+                }
+                o.mixed[(size_t) t * H + d] = (float) (m / S);
+            }
+        }
+        return o;
+    };
+    // the largest error relative to the largest reference value
+    auto rel = [](const std::vector<float>& got, const std::vector<float>& want) {
+        double e = 0, m = 0;
+        for (size_t i = 0; i < want.size(); ++i) {
+            e = std::max(e, (double) std::fabs(got[i] - want[i]));
+            m = std::max(m, (double) std::fabs(want[i]));
+        }
+        return m > 0 ? e / m : e;
+    };
     int bad = 0;
     for (int mode = 0; mode < 3; ++mode)
         for (int inject = 0; inject < 2; ++inject) {
             const Out wide = run(TM, mode, inject != 0);
+            {
+                const Out ref = reference(mode, inject != 0);
+                const double er = rel(wide.r, ref.r), em = rel(wide.mixed, ref.mixed), ei = inject ? rel(wide.inj, ref.inj) : 0.0;
+                const bool ok = er < 1e-6 && em < 1e-5 && ei < 1e-5;
+                bad += !ok;
+                std::printf("%s mode %d inject %d vs CPU: R %.2e mixed %.2e inject %.2e\n", ok ? "ok  " : "FAIL", mode, inject, er,
+                            em, ei);
+            }
             for (int T = 1; T <= TM; ++T) {
                 const Out o = run(T, mode, inject != 0);
                 mix(o.r, (size_t) T * KT);
@@ -143,5 +226,74 @@ int main() {
         }
     std::printf("hc_fp8_mix_parity: %d window/token mismatches (must be 0), checksum %016llx\n", bad,
                 (unsigned long long) sum);
+    // Wide-window bitwise invariance (T = 81..256 vs T = 1): covers the wide down_small and grouped_up_wide paths.
+    {
+        constexpr int WM = 256;
+        const int widths[] = {81, 110, 128, 160, 161, 224, 256};
+        const std::vector<float> wRin = floats((size_t) WM * KT, 1.f), wbo = floats((size_t) WM * H, 1.f),
+                                 wparts = floats((size_t) WM * CK * H, 1.f), wcw = floats((size_t) WM * CK, 0.5f),
+                                 wsh = floats((size_t) WM * H, 1.f), winj = floats((size_t) WM * S, 1.f);
+        float *wR = upload(wRin), *wB = upload(wbo), *wP = upload(wparts), *wC = upload(wcw), *wS = upload(wsh),
+              *wI = upload(winj);
+        float *wRo = nullptr, *wMix = nullptr, *wIo = nullptr;
+        cudaMalloc(&wRo, (size_t) WM * KT * 4);
+        cudaMalloc(&wMix, (size_t) WM * H * 4);
+        cudaMalloc(&wIo, (size_t) WM * S * 4);
+        auto wargs = [&](int T, int off, int mode, bool inject) {
+            K::HcFusedArgs a;
+            a.T = T; a.n_embd = H;
+            a.R = wR + (size_t) off * KT; a.R_out = wRo + (size_t) off * KT;
+            a.apply = mode != 0;
+            a.bo_prev = mode == 1 ? wB + (size_t) off * H : nullptr;
+            a.c_parts = mode == 2 ? wP + (size_t) off * CK * H : nullptr;
+            a.c_w = mode == 2 ? wC + (size_t) off * CK : nullptr;
+            a.c_shared = mode == 2 ? wS + (size_t) off * H : nullptr;
+            a.c_k = mode == 2 ? CK : 0;
+            a.inj_prev = mode != 0 ? wI + (size_t) off * S : nullptr;
+            a.w_norm = d_gain; a.w_down = w_down; a.w_up = w_up;
+            a.w_inject = inject ? d_wi : nullptr; a.inject_out = inject ? wIo + (size_t) off * S : nullptr;
+            a.mixed = wMix + (size_t) off * H;
+            return a;
+        };
+        int wbad = 0;
+        for (int mode = 0; mode < 3; ++mode) {
+            for (int inject = 0; inject < 2; ++inject) {
+                cudaMemset(wRo, 0xaa, (size_t) WM * KT * 4);
+                cudaMemset(wMix, 0xaa, (size_t) WM * H * 4);
+                cudaMemset(wIo, 0xaa, (size_t) WM * S * 4);
+                for (int t = 0; t < WM; ++t) {
+                    if (!K::hc_fp8_mix_read(wargs(1, t, mode, inject != 0), nullptr)) {
+                        std::printf("hc_fp8_mix_parity: wide T=1 refused\n");
+                        std::exit(1);
+                    }
+                }
+                cudaDeviceSynchronize();
+                std::vector<float> rR((size_t) WM * KT), rM((size_t) WM * H), rI((size_t) WM * S);
+                cudaMemcpy(rR.data(), wRo, rR.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(rM.data(), wMix, rM.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(rI.data(), wIo, rI.size() * 4, cudaMemcpyDeviceToHost);
+                std::vector<float> tR(rR.size()), tM(rM.size()), tI(rI.size());
+                for (int W : widths) {
+                    cudaMemset(wRo, 0x55, (size_t) WM * KT * 4);
+                    cudaMemset(wMix, 0x55, (size_t) WM * H * 4);
+                    cudaMemset(wIo, 0x55, (size_t) WM * S * 4);
+                    if (!K::hc_fp8_mix_read(wargs(W, 0, mode, inject != 0), nullptr)) {
+                        std::printf("hc_fp8_mix_parity: wide T=%d refused\n", W);
+                        std::exit(1);
+                    }
+                    cudaDeviceSynchronize();
+                    cudaMemcpy(tR.data(), wRo, (size_t) W * KT * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(tM.data(), wMix, (size_t) W * H * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(tI.data(), wIo, (size_t) W * S * 4, cudaMemcpyDeviceToHost);
+                    wbad += std::memcmp(tR.data(), rR.data(), (size_t) W * KT * 4) != 0;
+                    wbad += std::memcmp(tM.data(), rM.data(), (size_t) W * H * 4) != 0;
+                    if (inject) wbad += std::memcmp(tI.data(), rI.data(), (size_t) W * S * 4) != 0;
+                }
+            }
+        }
+        std::printf("hc_fp8_mix_parity: wide T=81..256 vs T=1: %d mismatches (must be 0)\n", wbad);
+        bad += wbad;
+        for (float* p : {wR, wB, wP, wC, wS, wI, wRo, wMix, wIo}) cudaFree(p);
+    }
     return bad == 0 ? 0 : 1;
 }

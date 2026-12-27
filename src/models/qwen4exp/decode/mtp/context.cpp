@@ -1,5 +1,7 @@
 #include "common.hpp"
+#include "basalt/kernels/fitq1_gpu.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/kernels/elementwise.hpp"
 
 namespace basalt::core {
 
@@ -13,7 +15,7 @@ void MtpDrafter::ctx_note(int64_t t) {
 }
 
 void MtpDrafter::note_candidates(const int32_t* ids, int n) {
-    if (n_xcap_ == 0 || ids == nullptr) return;
+    if (dead_ || n_xcap_ == 0 || ids == nullptr) return;
     for (int i = 0; i < n; ++i) {
         if ((int64_t) xlist_.size() + (int64_t) xpend_.size() >= n_xcap_ - kDraftCtxPickRows) return;
         const int32_t t = ((const volatile int32_t*) ids)[i];
@@ -22,7 +24,7 @@ void MtpDrafter::note_candidates(const int32_t* ids, int n) {
 }
 
 void MtpDrafter::begin_request(const int64_t* prompt, int64_t n) {
-    if (n_xcap_ == 0) return;
+    if (dead_ || n_xcap_ == 0) return;
     const OnDevice on_device(device_);
     for (int32_t t : xlist_) in_sub_[(size_t) t] = 0;
     for (int32_t t : xpend_) in_sub_[(size_t) t] = 0;
@@ -56,6 +58,9 @@ void MtpDrafter::ctx_flush(cudaStream_t cs) {
     if (rows_mapped_) {   // the rows are read through the map, so the ids (and a Q8_0 head's 2-bit rows) only
         cudaMemcpyAsync(dvocab_ + at, dxids_, (size_t) n * 4, cudaMemcpyDeviceToDevice, cs);
         if (proxy_ != nullptr) basalt::kernels::q80_proxy_pack(head_->weights(), at, n, proxy_, n_tier1_, cs, dvocab_);
+    } else if (basalt::fitq1_tensor_type((uint32_t) head_->type())) {
+        basalt::kernels::fitq1_sub_rows(head_->weights(), dhead_, dxids_, at, n, cs);
+        cudaMemcpyAsync(dvocab_ + at, dxids_, (size_t) n * 4, cudaMemcpyDeviceToDevice, cs);
     } else {
         const int64_t row_bytes = (int64_t) head_->row_bytes();
         basalt::kernels::gather_rows((const uint8_t*) head_->weights(), row_bytes, dxids_, n, dhead_ + at * row_bytes, cs);

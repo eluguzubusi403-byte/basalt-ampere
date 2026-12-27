@@ -112,10 +112,10 @@ int main(int argc, char** argv) {
     fs::create_directories(dir);
     { std::ofstream f(dir + "/m-1x2.prof", std::ios::binary); f << "x"; }
     check(missing_shipped_profile(dir, {"m-1x2.prof"}).empty(), "a profile that is there passes");
-    const std::string second = missing_shipped_profile(dir, {"m-1x2.prof", "m-1x2-dspark.prof"});
-    check(has(second, "m-1x2-dspark.prof"), "the second profile missing is named");
-    { std::ofstream f(dir + "/m-1x2-dspark.prof", std::ios::binary); }
-    check(has(missing_shipped_profile(dir, {"m-1x2-dspark.prof"}), "m-1x2-dspark.prof"), "an empty profile is refused");
+    const std::string second = missing_shipped_profile(dir, {"m-1x2.prof", "m-1x2-extra.prof"});
+    check(has(second, "m-1x2-extra.prof"), "the second profile missing is named");
+    { std::ofstream f(dir + "/m-1x2-extra.prof", std::ios::binary); }
+    check(has(missing_shipped_profile(dir, {"m-1x2-extra.prof"}), "m-1x2-extra.prof"), "an empty profile is refused");
 
     fs::remove_all(root);
 
@@ -125,7 +125,6 @@ int main(int argc, char** argv) {
         std::printf("FAIL no data/profiles folder given\n");
     } else {
         check_split(argv[1], "hy4flash-42x512.prof", 41, 512, 21);     // 41 MoE layers, no card runs none
-        check_split(argv[1], "deepseek41-40x384.prof", 40, 384, 20);
     }
 
     std::printf(fails == 0 ? "shipped_profiles ok\n" : "shipped_profiles FAILED\n");

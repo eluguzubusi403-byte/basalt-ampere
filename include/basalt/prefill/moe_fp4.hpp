@@ -88,6 +88,7 @@ struct Product {
     int64_t blocks = 0;
     const int32_t* dst_ids = nullptr;
     float gate_softcap = 0.0f, up_softcap = 0.0f;
+    float swiglu_limit = 0.0f;   ///< optional clamped SwiGLU limit (> 0: gate <= limit, up in [-limit, limit], IEEE expf)
     bool two = false;   ///< the activations as two FP4 terms (quantize's `two`: planes of 2 * w_cols values a row)
     /// A layer's gate/up product (base set, swiglu): the tail-scaled GELU gate (tanh form) gelu(g s_gate) (u s_up) s_down
     /// in place of the SwiGLU (no softcaps).
@@ -125,12 +126,6 @@ int run_length(const Group& g, int i0, int64_t row_cap);
 /// The whole group as runs of at most `row_cap` rows each (H holds a run's rows); returns the number of runs.
 int run_group(const Group& g, int64_t row_cap, void* stream);
 
-/// Ampere FP16 backend (experiment): true when BASALT_MOE_FP16_BACKEND=1 names this layer
-/// (BASALT_MOE_FP16_LAYER=n). SM86 only in practice; every other layer keeps the FP4 path.
-bool fp16_backend_wanted(int64_t layer);
-/// Runs the group's experts as dequantized FP16 products through cuBLAS (Backend A), in runs of `row_cap` rows.
-void run_fp16(const Group& g, int64_t row_cap, void* stream);
-
 /// Experts per host-sync-free flat NVFP4 batch (blob pointers travel in kernel params, 1 KB).
 constexpr int kMaxBatch = 128;
 
@@ -163,11 +158,18 @@ struct Batch {
 bool tma_fits(int n_embd, int ff);
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
 void run_batch(const Batch& b, void* stream);
-/// The fused batch path's FP16 variant (H BF16, absolute rows).
-void run_batch_fp16(const Batch& b, int64_t layer, void* stream);
-bool grouped_gemm_wanted(int64_t layer);
-int grouped_gemm_size();
-bool run_batch_fp16_grouped(const Batch& b, void* stream);
+/// TP=2: one layer's batches with the down product's FP4 rows scaled by the full row's amax (both ranks' ff halves),
+/// as one card scales them: every batch's gate/up and this rank's amax (in pick order) into buf[rank * rows + j],
+/// exchange (a sum across the ranks of 2 rows floats, buf zeroed first), then every batch's quantize and down.
+/// `buf` holds 3 rows + 4 floats; rows = the batches' total_rows.
+struct TpAmax {
+    float* buf = nullptr;
+    int rank = 0;
+    void (*exchange)(void* user, float* buf, int64_t n, void* stream) = nullptr;
+    void* user = nullptr;
+    const int32_t* slot = nullptr;   ///< [rows]: pick t * k + j -> its grouped row (each rank groups its own way)
+};
+void run_batches_tp(const Batch* bs, int nb, const TpAmax& h, void* stream);
 
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void warm();

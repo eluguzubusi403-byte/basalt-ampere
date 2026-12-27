@@ -44,6 +44,6 @@ public:
 std::unique_ptr<PromptRunner> make_prompt(InklingModel& m, void* stream, std::string& err);
 
 /// The device bytes of the prompt path (one for every session, including its loaned DSpark prompt tap when `drafter` is on).
-uint64_t prompt_bytes(const Geometry& g, bool drafter = false);
+uint64_t prompt_bytes(const Geometry& g, bool drafter = false, bool loopcd = false);
 
 }  // namespace basalt::models::inkling2

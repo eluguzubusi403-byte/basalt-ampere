@@ -36,14 +36,18 @@ namespace {
 __global__ void combine(const float* __restrict__ parts, const float* __restrict__ weights,
                         const float* __restrict__ shared, float* __restrict__ output,
                         int64_t n_embd, int k) {
+    // a programmatic dependent of the experts' last kernel, and the next read's first kernel starts during this one
+    pdl_launch_dependents();
+    pdl_wait();
     // blockIdx.y = the token of a multi-token launch (0 for the single one)
     const int64_t tk = blockIdx.y;
     parts += tk * k * n_embd; weights += tk * k; if (shared) shared += tk * n_embd; output += tk * n_embd;
     const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (col >= n_embd) return;
-    float sum = parts[col] * weights[0];
+    float sum = parts[col] * weights[0];          // the first product, rounded
     for (int expert = 1; expert < k; ++expert) {
-        sum += parts[int64_t(expert) * n_embd + col] * weights[expert];
+        // one FMA per expert, in order: left to the compiler's contraction, a build may fuse a different product
+        sum = fmaf(parts[int64_t(expert) * n_embd + col], weights[expert], sum);
     }
     if (shared) sum += shared[col];
     output[col] = sum;
@@ -78,8 +82,8 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
-    combine<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        parts, weights, shared, output, n_embd, int(k));
+    launch_pdl(combine, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), dim3(256), 0,
+               static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k));
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -113,12 +117,13 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
     auto row = [&](int j) -> float {
         const int64_t off = (tk * k + j) * n_embd + col;
         const int kd = s_kind[j];
-        if ((unsigned) kd <= 1u) return __fadd_rn(0.0f, parts[off]);   // CUDA0's own and its PCIe share
+        if ((unsigned) kd <= 1u) return __fadd_rn(0.0f, parts[off]);   // CUDA0's own and its staged share
         return __ldcv(kd >= 2 ? peer_rows + off : cpu_rows + off);
     };
-    float sum = row(0) * weights[0];
+    float sum = row(0) * weights[0];            // the first product, rounded
     for (int expert = 1; expert < k; ++expert) {
-        sum += row(expert) * weights[expert];
+        // one FMA per expert, in order: left to the compiler's contraction, a build may fuse a different product
+        sum = fmaf(row(expert), weights[expert], sum);
     }
     if (shared) sum += sh_gate ? sh_mul(shared[tk * n_embd + col], sh_gate[tk]) : shared[tk * n_embd + col];
     output[tk * n_embd + col] = sum;
@@ -177,7 +182,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
 #pragma unroll
     for (int j = 0; j < KM; ++j) {
         if (j >= k) break;
-        if ((unsigned) s_kind[j] <= 1u)   // CUDA0's own and its PCIe share
+        if ((unsigned) s_kind[j] <= 1u)   // CUDA0's own and its staged share
             v[j] = make_float4(__fadd_rn(0.0f, v[j].x), __fadd_rn(0.0f, v[j].y), __fadd_rn(0.0f, v[j].z),
                                __fadd_rn(0.0f, v[j].w));
         else if (TAG && s_kind[j] >= 2)
@@ -243,14 +248,16 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
         }
         if (pmark && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) st_release_gpu(cpu_seen, ring);   // its rows are in
     }
-    float sx = v[0].x * w[0], sy = v[0].y * w[0], sz = v[0].z * w[0], sw = v[0].w * w[0];
+    float sx = v[0].x * w[0], sy = v[0].y * w[0], sz = v[0].z * w[0], sw = v[0].w * w[0];   // first products, rounded
 #pragma unroll
     for (int j = 1; j < KM; ++j) {
         if (j >= k) break;
-        sx += v[j].x * w[j];
-        sy += v[j].y * w[j];
-        sz += v[j].z * w[j];
-        sw += v[j].w * w[j];
+        // one FMA per expert, in order, as the one-column combine sums: left to the compiler's contraction, the
+        // two kernels may fuse different products
+        sx = fmaf(v[j].x, w[j], sx);
+        sy = fmaf(v[j].y, w[j], sy);
+        sz = fmaf(v[j].z, w[j], sz);
+        sw = fmaf(v[j].w, w[j], sw);
     }
     if (shared) { sx += h.x; sy += h.y; sz += h.z; sw += h.w; }
     *reinterpret_cast<float4*>(output + tk * n_embd + col) = make_float4(sx, sy, sz, sw);
@@ -267,15 +274,10 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         (cpu_done != nullptr && (dep || tag_done == nullptr || cpu_seen == nullptr)))
         throw std::invalid_argument("dec_moe_combine requires a stream, width, 1..15 experts, tokens");
     if (dm_combine4_on() && peer_done_m == nullptr && n_embd % 4 == 0 && k <= 10) {
-        cudaLaunchAttribute at[1];
-        at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        at[0].val.programmaticStreamSerializationAllowed = 1;
         cudaLaunchConfig_t cfg{};
         cfg.gridDim = dim3(unsigned((n_embd / 4 + 127) / 128), (unsigned) n_tok);
         cfg.blockDim = dim3(128);
         cfg.stream = static_cast<cudaStream_t>(stream);
-        cfg.attrs = at;
-        cfg.numAttrs = dep ? 1 : 0;
         const int ki = int(k);
         const volatile uint32_t* none = nullptr;
         unsigned* nseen = nullptr;

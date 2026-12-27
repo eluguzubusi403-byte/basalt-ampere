@@ -43,12 +43,6 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
 void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R,
                   const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
                   void* stream);
-/// H4's two-card split of the hc up-mix (BASALT_GR_SPLIT=1; test feature): layer `layer`'s gr_up_mix runs its Y tiles
-/// on the main card and the other visible card at once, the other card's rows staged through pinned memory.  False
-/// when it did not run - the caller runs gr_up_mix_q (or gr_up_mix_f8); no write of the split is left pending then.
-bool gr_up_mix_split(int64_t layer, const float* lo, int8_t* lq, float* ls, const int8_t* wq, const void* ws,
-                     const uint16_t* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16,
-                     uint16_t* mixed_h, int64_t T, void* stream, bool f8);
 /// The hc read of one half for a token, all streams at once, over the BF16 rows R [T][HC][N]: with bo, first the
 /// previous half's write R += bo 2 sigmoid(inj / hc) (rounded to BF16, stored); then the row scales rs [T][HC], the
 /// normed rows z = R rs w_norm, this half's injection logits inj [T][HC] = w_inj (BF16 [HC][D]) . z, and z's BF16

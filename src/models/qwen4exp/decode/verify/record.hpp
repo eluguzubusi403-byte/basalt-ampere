@@ -1,5 +1,6 @@
 #pragma once
 
+#include "basalt/core/model_file.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -33,9 +34,6 @@ struct Verifier::WindowRecorder {
     void stamp(int64_t l, int i) const {
         if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
     }
-    void f2(int64_t l, int slot, cudaStream_t q) const {
-        if (v_.f2_on_) kernels::gpu_stamp(v_.f2_, (int) (l * kF2Per + slot), q);
-    }
     bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
 
     Verifier& v_;
@@ -55,14 +53,13 @@ struct Verifier::WindowRecorder {
     const int64_t HS = (int64_t) kernels::NG_HIST * kernels::ple_hc_dim();
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && v_.ple_stage();
-    const bool dm = v_.dm_ != nullptr && (!v_.batch_rec_ || (v_.batch_dm_ && T <= v_.dm_rows_));   // the device-planned tail (one group; a batch window of more rows than it holds plans on the host)
+    const bool dm = v_.tail_on() && (!v_.batch_rec_ || (v_.batch_dm_ && T <= v_.dm_rows_));   // the device-planned tail (one group; a batch window of more rows than it holds plans on the host)
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
     // L2 at its end
-    // (the fused read is built for Flash-Next's widths only)
-    // the fused read: Flash-Next's widths, and the 2048-wide shape's build of it (no router there)
-    const bool dec_hc = kernels::hc_fused_supported() && !g.dense() &&
-                        (basalt::models::qwen4exp::shape_is_flash() ||
-                         basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
+    // the fused read: the widths hc_fused builds (Flash-Next's and the 2048-wide shape's), on 8-bit copies; FP8 rows
+    // (hc_fp8) take fused_gr_read_multi's FP8 read
+    const bool dec_hc = kernels::hc_fused_supported() && !g.dense() && !basalt::core::hc_fp8_loaded() &&
+                        kernels::hc_fused_shape_ok(g.n_embd, g.hc_lr, g.n_expert, ss.k);
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;
@@ -79,10 +76,10 @@ struct Verifier::WindowRecorder {
     kernels::GdnCommitLayers lazy_args{};
     bool lz_open = false;   // a lazy launch not joined yet
     bool ring_fork = false;   // the group's ring stream is joined in post
-    int mid_ord = 0;   // the mid chain's launches so far in this graph
     bool glue_on = false;   // post's gate/up launch plans the group's VRAM share
     bool comb_def = false;   // post left the routed experts' combine to the next layer's first read (or flush_comb)
     void flush_comb();
+    int comb_columns(int64_t l) const;
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 

@@ -14,6 +14,7 @@ import threading
 import time
 
 HISTORY = 60
+HWMON_ROOT = "/sys/class/hwmon"
 
 
 # ------------------------------------------------------------------------------------------------ NVML
@@ -208,6 +209,32 @@ def gpu_reader(index=0):
     return _Nvml(index)
 
 
+def machine_cards(factory=gpu_reader) -> list[dict]:
+    """Every card a `gpu` setting can name, in use or not, as {"index", "name", "gib"}: nvidia-smi's numbers, or the places in
+    CUDA_VISIBLE_DEVICES when the server was started with it. [] when they are not known."""
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        lib, count = _load_nvml(), ctypes.c_uint()
+        try:
+            if lib is None or (getattr(lib, "nvmlDeviceGetCount_v2", None) or lib.nvmlDeviceGetCount)(ctypes.byref(count)) != 0:
+                return []
+        except (AttributeError, OSError):
+            return []
+        numbers = list(range(count.value))
+    elif all(x.strip().isascii() and x.strip().isdigit() for x in visible.split(",")):
+        numbers = [int(x) for x in visible.split(",")]
+    else:                                               # none, or named by UUID
+        return []
+    out = []
+    for place, number in enumerate(numbers):
+        card = factory(number)
+        if card.ok():
+            total = card.read().get("mem_total")
+            out.append({"index": place, "name": (card.name() or "GPU").removeprefix("NVIDIA ").removeprefix("GeForce "),
+                        "gib": round(total / 2**30) if total else None})
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ CPU / RAM
 def _cpu_name():
     if os.path.exists("/proc/cpuinfo"):
@@ -243,6 +270,16 @@ class _CpuRamFallback:
         return max(0.0, min(100.0, 100.0 * (1 - (cur[0] - prev[0]) / (cur[1] - prev[1]))))
 
     @staticmethod
+    def swap():
+        try:
+            info = dict(line.split(":", 1) for line in open("/proc/meminfo"))
+            total = int(info["SwapTotal"].split()[0]) * 1024
+            free = int(info["SwapFree"].split()[0]) * 1024
+            return total - free, total
+        except (OSError, KeyError, ValueError):
+            return None, None
+
+    @staticmethod
     def ram():
         try:
             with open("/proc/meminfo", encoding="ascii", errors="replace") as fp:
@@ -254,11 +291,60 @@ class _CpuRamFallback:
             return None, None
 
 
+class _Hwmon:
+    """CPU package and DIMM temperatures from sysfs hwmon; the sensor paths are found once, the values read every time."""
+
+    def __init__(self, root=HWMON_ROOT):
+        self.cpu_inputs, self.ram_inputs = [], []
+        try:
+            chips = sorted(os.listdir(root))
+        except OSError:
+            return
+        for chip in chips:
+            d = os.path.join(root, chip)
+            try:
+                name = self._text(os.path.join(d, "name"))
+                inputs = sorted(f for f in os.listdir(d) if f.startswith("temp") and f.endswith("_input"))
+            except OSError:
+                continue
+            if name == "coretemp" and not self.cpu_inputs:
+                package = [f for f in inputs if self._label(d, f) == "Package id 0"]
+                self.cpu_inputs = [os.path.join(d, f) for f in package or inputs]
+            elif name == "spd5118":
+                self.ram_inputs += [os.path.join(d, f) for f in inputs]
+
+    @staticmethod
+    def _text(path):
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+
+    def _label(self, d, input_name):
+        try:
+            return self._text(os.path.join(d, input_name[:-len("_input")] + "_label"))
+        except OSError:
+            return None
+
+    def _max(self, paths):
+        temps = []
+        for p in paths:
+            try:
+                temps.append(int(self._text(p)) / 1000.0)
+            except (OSError, ValueError):
+                continue
+        return max(temps) if temps else None
+
+    def cpu(self):
+        return self._max(self.cpu_inputs)
+
+    def ram(self):
+        return self._max(self.ram_inputs)
+
+
 # ------------------------------------------------------------------------------------------------ the sampler
 GPU_KEYS = ("util", "mem_used", "mem_total", "temp", "power", "power_limit", "pcie_gen", "pcie_gen_max", "pcie_width",
             "pcie_rx_mb", "pcie_tx_mb", "sm_clock", "mem_clock", "throttle")
 SERIES = ("tok_s", "prefill_tok_s_mean", "disk_read_mb")      # series kept as history
-GPU_SERIES = ("util", "power", "temp")         # per-card series kept as history
+GPU_SERIES = ("util", "power", "temp", "mem_used", "pcie_rx_mb", "pcie_tx_mb")     # per-card series kept as history
 
 
 def _r2(v):
@@ -266,13 +352,16 @@ def _r2(v):
 
 
 class Telemetry:
-    def __init__(self, extra=None, gpu_indices=None, gpu_factory=gpu_reader):
+    def __init__(self, extra=None, gpu_indices=None, gpu_factory=gpu_reader, hwmon_root=HWMON_ROOT, tick=None):
         """`extra()` returns the server's own speeds, recorded each second. `gpu_indices`: the engine's cards
         (NVML numbering); `gpu_factory(index)` returns a reader with ok(), read(), name() and optionally
-        driver_version(), cuda_version()."""
-        self.extra = extra
+        driver_version(), cuda_version(). `hwmon_root` is where the CPU and DIMM temperatures are read. `tick()` runs
+        after each sample (the server's high-water marks)."""
+        self.extra, self.tick = extra, tick
+        self.mem_peak: dict[int, int] = {}              # each card's most memory used since the sampler started
         self.lock = threading.Lock()
         self.now: dict = {"gpus": [], "cpu": None, "cpu_cores": None, "ram_used": None, "ram_total": None, "ram_cached": None,
+                          "swap_used": None, "swap_total": None, "cpu_temp": None, "ram_temp": None,
                           "disk_read_mb": None}       # a sample's keys, before the first sample
         self.hist = {k: collections.deque(maxlen=HISTORY) for k in SERIES}
         self.slot_hist = collections.deque(maxlen=HISTORY)     # per sample: each slot's tok/s
@@ -284,6 +373,7 @@ class Telemetry:
         except ImportError:
             self.ps = None
         self.fallback = _CpuRamFallback()
+        self.hwmon = _Hwmon(hwmon_root)
         first = self.gpus[0][1] if self.gpus else None
         self.static = {
             "gpus": [{"index": i, "name": g.name(), "bus": g.bus_id() if hasattr(g, "bus_id") else None}
@@ -330,6 +420,7 @@ class Telemetry:
                 r = {}
             s["gpus"].append({"index": i, **{k: r.get(k) for k in GPU_KEYS}})
         s["cpu"] = s["ram_used"] = s["ram_total"] = None
+        s["swap_used"] = s["swap_total"] = None
         s["cpu_cores"] = s["ram_cached"] = None
         if self.ps:
             try:
@@ -337,12 +428,16 @@ class Telemetry:
                 s["cpu_cores"] = self.ps.cpu_percent(interval=None, percpu=True)    # by logical processor
                 vm = self.ps.virtual_memory()
                 s["ram_used"], s["ram_total"] = vm.total - vm.available, vm.total
+                sm = self.ps.swap_memory()
+                s["swap_used"], s["swap_total"] = sm.used, sm.total
                 s["ram_cached"] = getattr(vm, "cached", None)                         # the page cache (Linux)
             except (OSError, RuntimeError):
                 pass
         else:
             s["cpu"] = self.fallback.cpu()
             s["ram_used"], s["ram_total"] = self.fallback.ram()
+            s["swap_used"], s["swap_total"] = self.fallback.swap()
+        s["cpu_temp"], s["ram_temp"] = self.hwmon.cpu(), self.hwmon.ram()
         s["disk_read_mb"] = self._disk()
         if self.extra:
             try:
@@ -354,6 +449,11 @@ class Telemetry:
     def record(self, s: dict) -> None:
         """Make sample `s` the current reading and add it to the history."""
         with self.lock:
+            for g in s["gpus"]:                         # each reading carries its card's high-water mark
+                if isinstance(g.get("mem_used"), int):
+                    self.mem_peak[g["index"]] = max(self.mem_peak.get(g["index"], 0), g["mem_used"])
+                if g["index"] in self.mem_peak:
+                    g["mem_used_peak"] = self.mem_peak[g["index"]]
             self.now = s
             for k in SERIES:
                 self.hist[k].append(_r2(s.get(k)))
@@ -368,7 +468,17 @@ class Telemetry:
     def _loop(self):
         while not self._stopped.is_set():
             self.record(self.sample())
+            if self.tick:
+                try:
+                    self.tick()
+                except Exception:  # noqa: BLE001 - telemetry must never take the server down
+                    pass
             self._stopped.wait(1.0)
+
+    def current(self):
+        """The latest readings and machine details, without the chart history."""
+        with self.lock:
+            return self.now.copy(), self.static.copy()
 
     def snapshot(self):
         with self.lock:

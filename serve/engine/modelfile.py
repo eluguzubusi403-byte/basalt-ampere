@@ -2,6 +2,7 @@
 its sections into memory, and the vision programs open the projector inside the file themselves."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import struct
@@ -62,18 +63,40 @@ def sampling_defaults(meta: dict) -> dict:
 TOKENIZER_SECTIONS = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja")
 
 
-def tokenizer_files(mf: ModelFile) -> dict[str, bytes]:
-    """The `tokenizer/*` sections the server reads, by file name (those a pack lacks are absent)."""
-    if "tokenizer/vocab.json" not in mf.sections:
+def hf_tokenizer_files(tokenizer_json: bytes, pre: str) -> dict[str, bytes]:
+    """vocab.json, merges.txt and token_type.json from a Hugging Face BPE tokenizer.json: its special added tokens are
+    control tokens (type 3), the others user-defined (type 4). The tokenizer.json becomes `{"pre": pre}`."""
+    j = json.loads(tokenizer_json)
+    vocab = dict(j["model"]["vocab"])
+    vocab.update({t["content"]: t["id"] for t in j.get("added_tokens", [])})
+    types = [1] * (max(vocab.values()) + 1)
+    for t in j.get("added_tokens", []):
+        types[t["id"]] = 3 if t.get("special") else 4
+    merges = [m if isinstance(m, str) else " ".join(m) for m in j["model"]["merges"]]
+    return {"vocab.json": json.dumps(vocab, ensure_ascii=False).encode("utf-8"),
+            "merges.txt": "\n".join(merges).encode("utf-8"), "token_type.json": json.dumps(types).encode(),
+            "tokenizer.json": json.dumps({"pre": pre}).encode()}
+
+
+def tokenizer_files(mf: ModelFile, arch: str | None = None) -> dict[str, bytes]:
+    """The `tokenizer/*` sections the server reads, by file name (those a pack lacks are absent). A pack with only a
+    tokenizer.json gets the other files derived from it, its pre-tokenizer named by `arch`."""
+    files = {n: mf.read("tokenizer/" + n) for n in TOKENIZER_SECTIONS if "tokenizer/" + n in mf.sections}
+    if "vocab.json" not in files and "tokenizer.json" in files:
+        files.update(hf_tokenizer_files(files["tokenizer.json"], arch or ""))
+    if "vocab.json" not in files:
         raise ValueError(f"{mf.path}: no tokenizer sections")
-    return {n: mf.read("tokenizer/" + n) for n in TOKENIZER_SECTIONS if "tokenizer/" + n in mf.sections}
+    return files
 
 
-def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True) -> dict:
+def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True, vision_exe: str | None = None) -> dict:
     """The vision sidecar's config, which names the model file (the sidecar opens `vision/mmproj` inside it);
     ValueError names what is missing."""
     engine = Path(engine_bin).resolve()
-    side = engine.parent / (VISION_EXE + engine.suffix)   # with the engine's suffix: basalt-vision.exe on Windows
+    if vision_exe:
+        side = Path(vision_exe).resolve()
+    else:
+        side = engine.parent / (VISION_EXE + engine.suffix)   # with the engine's suffix: basalt-vision.exe on Windows
     if "vision/mmproj" not in mf.sections:
         raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
     if sidecar and not side.is_file():
@@ -84,12 +107,13 @@ def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True) -> dict:
 @dataclass(frozen=True)
 class ModelSpec:
     """One model the server runs. `engine_words` are its engine flags as given. `vision`: a GPU number as a string, "cpu"
-    or "dynamic". `gpu`: as --gpu."""
+    or "dynamic". `gpu`: as --gpu. `vision_exe`: optional custom path to the vision executable (for --vision cpu)."""
     path: str
     alias: str | None = None
     gpu: object = None
     vision: bool | str = False
     engine_words: tuple[str, ...] = ()
+    vision_exe: str | None = None
 
 
 def model_config(spec: ModelSpec, engine_bin: str) -> dict:
@@ -104,21 +128,31 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     words = with_conversation_dir(list(spec.engine_words), cdir)
     args = ["--model", path]   # settings come from the engine defaults and the server
     args += words
-    cdir.mkdir(parents=True, exist_ok=True)
+    try:
+        cdir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        if not isinstance(e, PermissionError) and e.errno != errno.EROFS:
+            raise
+        raise type(e)(e.errno, f"{e.strerror}. Cannot create the model cache for engine.log. "
+                      "Give the server user write access to the cache parent. In a container, check that /data is writable",
+                      str(cdir)) from e
     cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "basalt",
            "sampling": sampling_defaults(meta),
-           "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
-           "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
-           "tokenizer": tokenizer_files(mf)}
-    if vision and dialect_for(cfg["arch"]).in_engine_vision:
+           "arch": (meta.get("gguf_kv") or {}).get("general.architecture") or meta.get("arch"),
+           "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log")}
+    cfg["tokenizer"] = tokenizer_files(mf, cfg["arch"])
+    if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
-        if "vision/mmproj" not in mf.sections:
+        if dialect.vision_layers_key:
+            if not ((meta.get("gguf_kv") or {}).get(dialect.vision_layers_key) or "vision" in mf.sections):
+                raise ValueError("this model file has no image encoder; drop --vision")
+        elif "vision/mmproj" not in mf.sections:
             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
         args.append("--vision")
         cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}
         return cfg
-    v = vision_config(mf, engine_bin, sidecar=vision != "dynamic") if vision else None
+    v = vision_config(mf, engine_bin, sidecar=vision != "dynamic", vision_exe=spec.vision_exe) if vision else None
     if v:
         v["mode"] = vision
         v["gpu"] = vision != "cpu"

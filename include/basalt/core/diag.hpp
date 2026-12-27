@@ -3,8 +3,6 @@
 
 #include <map>
 #include <string>
-#include <vector>
-#include <vector>
 
 namespace basalt::core {
 
@@ -19,23 +17,10 @@ struct Diag {
     std::string trace_dir;     ///< --trace-dir DIR: where the dumps go (default: basalt-traces)
     double trace_gap_ms = 0;   ///< --trace-gap-ms MS: a decode gap of MS or more dumps the flight recorder (at most once a minute)
     std::string draft_log;     ///< --draft-log FILE: one line per verify window (width, accepted, ms)
-    std::string dec_profile;   ///< --dec-profile FILE: one CSV row per decode window (spans and host phases)
     bool zero_doorbell = false;   ///< --force-zero-doorbell: every window on the zero-doorbell graph (a scheduling test)
     bool main_card_bits = false;   ///< --diag-main-card-bits: a stage on another card computes the main card's bits (its cuBLAS algorithms, the SM count its kernels plan by): the bitwise A/B of a peer or a split against one card
     std::map<std::string, double> exp;   ///< --exp NAME=V: short-lived experiment gates, removed when they resolve
-    /// --test-gr-up-split: H4's two-GPU split harness of the prefill hc up-mix kernel (test only; no
-    /// production path reads it).  The harness runs on the first matching launch, prints its table and exits.
-    struct GrUpSplit {
-        bool on = false;          ///< the harness runs
-        bool check = true;        ///< --test-gr-up-no-check: skip the bitwise check against the full run
-        bool exit_after = false;  ///< --test-gr-up-exit: leave the engine after the table (default: keep running)
-        int repeats = 30;         ///< measured passes per split
-        int warmup = 20;          ///< unmeasured passes per split
-        int helper = -1;          ///< the helper card; -1: the other visible card
-        int skip = 0;             ///< matching calls to skip before the harness runs
-        std::vector<int> tiles;   ///< tiles on the helper card; empty: the default fractions of the Y axis
-    };
-    GrUpSplit gr_up_split;
+    std::string exp_case;   ///< --exp <name>=PATH: path argument for an experiment gate
 };
 
 inline Diag& diagnostics() {

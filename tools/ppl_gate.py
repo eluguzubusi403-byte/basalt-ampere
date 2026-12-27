@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Perplexity and KL divergence through the decode path, against a llama.cpp base.
+"""Perplexity and KL divergence through the decode path, against a KL-divergence base.
 
-The base is `llama-perplexity --kl-divergence-base`'s file (wikitext-2, 512-token chunks, second half scored). The
-engine runs as `--serve` with the model plus --ppl-base and --ppl-out; per chunk it reads the first half as a prompt
-and teacher-forces the rest through verify windows of T tokens (see the engine's ppl_gate.hpp). It sets --spec 5 and,
-when there are two visible GPUs, --gpu 0,1 --gpu-mode peer (--gpu-mode goes only with two or more cards, so a --gpu
-that names one card drops it). `--architecture qwen4exp` also disables adaptive swaps so placement stays
-fixed. Flags passed after the tool's options replace these defaults.
+The base is `llama-perplexity --kl-divergence-base`'s file (wikitext-2, 512-token chunks, second half scored) or a
+`_qbench_` base (chunks of their own lengths: a prompt, then its scored response; tools/convert/ms_flashnext_eval.py
+--qbench). The engine runs as `--serve` with the model plus --ppl-base and --ppl-out; per chunk it reads the tokens up
+to the first scored position as a prompt and teacher-forces the rest through verify windows of T tokens (see the
+engine's ppl_gate.hpp). It sets --spec 5 and, when there are two visible GPUs, --gpu 0,1 --gpu-mode peer (--gpu-mode goes only with two or more cards, so a
+--gpu that names one card drops it). `--architecture qwen4exp`
+also disables adaptive swaps so placement stays fixed. Flags passed after the tool's options replace these defaults.
 
   python3 tools/ppl_gate.py --model FILE.basalt --architecture qwen4exp|inkling2|other \
                              --base base.kld --out DIR [--engine-bin BIN] [--chunks 20] [--t 3]
@@ -50,12 +51,22 @@ def _safe_exp(v: float) -> float:
 
 
 def read_base(path: str):
+    """(n_vocab, [(tokens, first scored position) a chunk]) of a _logits_ or _qbench_ base (basalt/program/ppl_gate.hpp)."""
     with open(path, "rb") as f:
-        if f.read(8) != b"_logits_":
-            sys.exit(f"{path}: not a llama.cpp KL-divergence base")
-        n_ctx, n_vocab, n_chunk = struct.unpack("<Iii", f.read(12))
-        toks = struct.unpack(f"<{n_ctx * n_chunk}i", f.read(4 * n_ctx * n_chunk))
-    return n_ctx, n_vocab, n_chunk, [toks[k * n_ctx:(k + 1) * n_ctx] for k in range(n_chunk)]
+        magic = f.read(8)
+        if magic == b"_logits_":
+            n_ctx, n_vocab, n_chunk = struct.unpack("<Iii", f.read(12))
+            toks = struct.unpack(f"<{n_ctx * n_chunk}i", f.read(4 * n_ctx * n_chunk))
+            return n_vocab, [(toks[k * n_ctx:(k + 1) * n_ctx], n_ctx // 2) for k in range(n_chunk)]
+        if magic != b"_qbench_":
+            sys.exit(f"{path}: not a KL-divergence base (_logits_ or _qbench_)")
+        n_vocab, n_chunk = struct.unpack("<ii", f.read(8))
+        table = struct.unpack(f"<{2 * n_chunk}I", f.read(8 * n_chunk))
+        chunks = []
+        for k in range(n_chunk):
+            n = table[2 * k]
+            chunks.append((struct.unpack(f"<{n}i", f.read(4 * n)), table[2 * k + 1]))
+        return n_vocab, chunks
 
 
 def summary(rows_path: str, extra: dict | None = None) -> str:
@@ -125,23 +136,25 @@ def summary(rows_path: str, extra: dict | None = None) -> str:
 def base_stats(path: str) -> str:
     """What the base file says on its own: llama.cpp's perplexity over the scored rows, without the engine.
 
-    The rows are the base file's own (positions n_ctx/2 .. n_ctx-2, log-probs as uint16 over [min, max]), and
+    The rows are the base file's own (each chunk's positions first .. n_tok-2, log-probs as uint16 over [min, max]), and
     `nll_base` is the same arithmetic the engine applies to them (`row()` in basalt/program/ppl_gate.hpp), so
     this is the target the engine's `nll` has to come near - and if the engine's own `nll_base` column
     disagrees, one of the two reads the file differently. Stdlib only: it seeks to the head and the target
     code instead of touching all 154880 columns of every row.
     """
-    n_ctx, n_vocab, n_chunk, toks = read_base(path)
-    first, rows = n_ctx // 2, n_ctx - 1 - n_ctx // 2
+    n_vocab, chunks = read_base(path)
+    with open(path, "rb") as f:
+        qbench = f.read(8) == b"_qbench_"
     row_bytes = (4 + n_vocab + n_vocab % 2) * 2
-    body = 20 + 4 * n_ctx * n_chunk
+    at = (16 + 8 * len(chunks) if qbench else 20) + 4 * sum(len(t) for t, _ in chunks)
     nll, top_lp = [], []
     with open(path, "rb") as f:
-        for c in range(n_chunk):
-            for r in range(rows):
-                f.seek(body + (c * rows + r) * row_bytes)
+        for toks, first in chunks:
+            for r in range(len(toks) - 1 - first):
+                f.seek(at)
+                at += row_bytes
                 scale, min_lp = struct.unpack("<ff", f.read(8))
-                tgt = toks[c][first + r + 1]
+                tgt = toks[first + r + 1]
                 f.seek(2 * tgt, 1)   # the head is 8 bytes, so code[tgt] starts 2*tgt past it
                 code = struct.unpack("<H", f.read(2))[0]
                 nll.append(-(scale * code + min_lp))
@@ -151,7 +164,7 @@ def base_stats(path: str) -> str:
     n = len(nll)
     mean = sum(nll) / n
     se = math.sqrt(max(0.0, sum(v * v for v in nll) / n - mean * mean) / max(1, n - 1))
-    return (f"base: {n_chunk} chunks, {rows} scored rows each, {n} rows read; vocab {n_vocab}\n"
+    return (f"base: {len(chunks)} chunks, {n} scored rows read; vocab {n_vocab}\n"
             f"base PPL {math.exp(mean):.4f} +/- {math.exp(mean) * se:.4f} (mean nll {mean:.5f})   "
             f"the row top log-prob the format claims: {min(top_lp):.4f} .. {max(top_lp):.4f} (should sit at 0)")
 
@@ -236,13 +249,14 @@ def set_args(args: list[str], extra: list[str]) -> list[str]:
 
 
 def run(a) -> int:
-    n_ctx, n_vocab, n_chunk, chunks = read_base(a.base)
-    first = n_ctx // 2
+    n_vocab, chunks = read_base(a.base)
+    n_chunk = len(chunks)
+    ctx = max(4096, max(len(t) for t, _ in chunks) + 64)
     model_path = Path(a.model)
     args = ["--model", str(model_path.resolve()), "--spec", "5"]
     if a.architecture == "qwen4exp":
         args += ["--adapt-swaps", "0", "--peer-adapt-swaps", "0"]
-    args += ["--max-context", "4096"]
+    args += ["--max-context", str(ctx)]
     # No conversation caching: each chunk must start from nothing (a reused prompt prefix would score rows
     # the engine did not read in this request), and a model whose session keeps no running state cannot
     # checkpoint at all - with caching on, serve fails the request with "this model keeps no checkpoint".
@@ -280,8 +294,9 @@ def run(a) -> int:
             sent = 0
             for p in range(passes):
                 for k in range(nc):
-                    ids = ",".join(str(t) for t in chunks[k][:first + 1])
-                    eng.stdin.write(f"GEN {n_ctx - 1 - first} ppl={k} ppl_t={a.t} {ids}\n")
+                    toks, first = chunks[k]
+                    ids = ",".join(str(t) for t in toks[:first + 1])
+                    eng.stdin.write(f"GEN {len(toks) - 1 - first} ppl={k} ppl_t={a.t} {ids}\n")
                     eng.stdin.flush()
                     for line in eng.stdout:
                         if line.startswith("ERR"):

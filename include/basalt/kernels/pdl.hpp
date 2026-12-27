@@ -76,16 +76,6 @@ __device__ __forceinline__ void pdl_launch_dependents() {
 #endif
 }
 
-/// L2 prefetch hint: cp.async.bulk.prefetch needs sm_90; below it this is a no-op.
-__device__ __forceinline__ void l2_prefetch(const void* src, unsigned bytes) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"(bytes) : "memory");
-#else
-    (void) src;
-    (void) bytes;
-#endif
-}
-
 #if defined(PDL_LAUNCH)
 /// The current device and the kernel's build both have griddepcontrol (compute capability 9.0+), per device.
 inline bool pdl_kernel_ok(const void* func) {
@@ -161,6 +151,27 @@ inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t s
     }
 #endif
     kernel<<<grid, block, smem, stream>>>(args...);
+}
+
+/// True when launch_pdl would launch `func` with the programmatic attribute on this thread right now
+/// (mirrors its check without consuming the scope's plain count). The kernel must carry its wait only then.
+inline bool pdl_will_launch(const void* func) {
+#if defined(PDL_LAUNCH)
+    PdlState& ps = pdl_state();
+    return ps.on && ps.plain == 0 && pdl_kernel_ok(func);
+#else
+    (void) func;
+    return false;
+#endif
+}
+
+/// Consumes one plain allowance of the scope, as launch_pdl's plain branch does; true when one was consumed.
+inline bool pdl_consume_plain() {
+#if defined(PDL_LAUNCH)
+    PdlState& ps = pdl_state();
+    if (ps.on && ps.plain > 0) { --ps.plain; return true; }
+#endif
+    return false;
 }
 
 }  // namespace basalt::kernels

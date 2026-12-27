@@ -1,6 +1,7 @@
 // src/vision/encoder_cuda.cu - see basalt/vision/encoder_cuda.hpp.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/log.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 
 #include <cublas_v2.h>
@@ -33,6 +34,12 @@ namespace basalt::vision {
 
 namespace {
 __global__ void probe_kernel(int*) {}
+
+// y[i] *= s[i % cols]: an int8 matrix's row scales on its product
+__global__ void scale_cols_kernel(float* y, const float* s, int cols, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] *= s[i % cols];
+}
 }  // namespace
 
 bool probe_device(std::string& err) {
@@ -89,10 +96,12 @@ struct CudaEncoder::Impl {
     // byte offsets of the tensors inside the weight image (host copy and device region share the layout)
     struct LayerOff {
         size_t ln1w, ln1b, ln2w, ln2b, bqkv, bo, bup, bdown, wqkv, wo, wup, wdown, ls1, ls2, apost, fpost, qn, kn;
+        size_t sqkv, so, sup, sdown;
     };
     struct Layer {
         float *ln1w, *ln1b, *ln2w, *ln2b, *bqkv, *bo, *bup, *bdown, *ls1, *ls2, *apost, *fpost, *qn, *kn;
         __nv_bfloat16 *wqkv, *wo, *wup, *wdown;
+        float *sqkv, *so, *sup, *sdown;   // row scales of int8 matrices; null for bf16 ones
     };
     int layers = 0, proj = 0, nmax = 0;
     float eps = 1e-6f;
@@ -130,6 +139,7 @@ struct CudaEncoder::Impl {
     // weight image
     uint8_t* image = nullptr;
     bool image_pinned = false;
+    bool fail_pinned_weights = false;   // test hook: the driver refuses page-locked memory
     size_t wbytes = 0;
     size_t o_wpatch = 0, o_wpatch2 = 0, o_bpatch = 0, o_pos = 0, o_postw = 0, o_postb = 0, o_bm0 = 0, o_bm2 = 0, o_wm0 = 0, o_wm2 = 0, o_newline = 0;
     size_t o_wpatch16 = 0, o_cls = 0;
@@ -141,6 +151,9 @@ struct CudaEncoder::Impl {
     float *wpatch = nullptr, *wpatch2 = nullptr, *bpatch = nullptr, *pos = nullptr, *postw = nullptr, *postb = nullptr, *bm0 = nullptr, *bm2 = nullptr, *newline = nullptr;
     float* clsrow = nullptr;
     __nv_bfloat16 *wm0 = nullptr, *wm2 = nullptr, *wpatch16 = nullptr;
+    bool rows8 = false;   // the linear weights are int8 rows
+    size_t o_sm0 = 0, o_sm2 = 0;
+    float *sm0 = nullptr, *sm2 = nullptr;
     // work buffers (nmax patches; the class-token tower's products a chunk of rows at a time); d_patches holds the picture's
     // bytes for the class-token tower
     float *d_patches = nullptr, *x = nullptr, *g = nullptr, *rope = nullptr, *d_out = nullptr;
@@ -187,6 +200,33 @@ struct CudaEncoder::Impl {
         image_pinned = false;
         image_device = -1;
     }
+    // the weight image's host memory: page-locked when `pinned` and the driver allows it, else pageable host memory
+    bool alloc_image(bool pinned, std::string& e) {
+        release_image();
+        if (pinned) {
+            int img_dev = -1;
+            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
+            else { (void) cudaGetLastError(); image_device = -1; }
+            const cudaError_t ce = fail_pinned_weights
+                                       ? cudaErrorMemoryAllocation
+                                       : cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault);
+            if (ce == cudaSuccess) {
+                image_pinned = true;
+                return true;
+            }
+            (void) cudaGetLastError();
+            image = nullptr;
+            image_device = -1;
+            basalt::log::warn("basalt vision",
+                              "cannot pin %.0f MiB for the image encoder weights (%s), falling back to pageable memory",
+                              (double) wbytes / 1048576.0, cudaGetErrorString(ce));
+        }
+        image = (uint8_t*) std::malloc(wbytes);
+        image_pinned = false;
+        image_device = -1;
+        if (!image) { e = "out of memory"; return false; }
+        return true;
+    }
 
     // the work buffers' sizes for `patches` patches, in placement order
     struct Work {
@@ -212,11 +252,12 @@ struct CudaEncoder::Impl {
                 up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
     }
 
-    // Y[M][N] = X[M][K] . W[N][K]^T
-    bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
+    // Y[M][N] = (X[M][K] . W[N][K]^T) * s[N]; no s: ones
+    bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K, const float* s = nullptr) {
         const float one = 1.f, zero = 0.f;
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        if (s) scale_cols_kernel<<<(M * N + 255) / 256, 256, 0, stream>>>(Y, s, N, M * N);
         return true;
     }
     bool gemm_f32(const float* X, const float* W, float* Y, int M, int N, int K) {
@@ -300,6 +341,10 @@ struct CudaEncoder::Impl {
         o_postw = take((size_t) E * 4);
         o_postb = take(hy4 ? 0 : (size_t) E * 4);
         o_newline = take(hy4 ? (size_t) proj * 4 : 0);
+        const TensorRef* first = m.find("v.blk.0.attn_qkv.weight");
+        rows8 = !hy4 && first && first->type == 24;   // the file's linear weights: int8 rows, else bf16
+        o_sm0 = take((size_t) 4 * E * 4);
+        o_sm2 = take((size_t) proj * 4);
         o_bm0 = take((size_t) 4 * E * 4);
         o_bm2 = take((size_t) proj * 4);
         o_wm0 = take((size_t) 4 * E * 4 * E * 2);
@@ -310,27 +355,10 @@ struct CudaEncoder::Impl {
             y.bqkv = take(3 * E * 4); y.bo = take(E * 4); y.bup = take((size_t) F * 4); y.bdown = take(E * 4);
             y.wqkv = take((size_t) 3 * E * E * 2); y.wo = take((size_t) E * E * 2);
             y.wup = take((size_t) F * E * 2); y.wdown = take((size_t) E * F * 2);
+            y.sqkv = take(3 * E * 4); y.so = take(E * 4); y.sup = take((size_t) F * 4); y.sdown = take(E * 4);
         }
         wbytes = cur;
-        release_image();
-        if (pinned) {
-            int img_dev = -1;
-            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
-            else { (void) cudaGetLastError(); image_device = -1; }
-            if (cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault) != cudaSuccess) {
-                (void) cudaGetLastError();
-                image = nullptr;
-                image_device = -1;
-                e = "cannot pin the encoder weights";
-                return false;
-            }
-            image_pinned = true;
-        } else {
-            image = (uint8_t*) std::malloc(wbytes);
-            image_pinned = false;
-            image_device = -1;
-            if (!image) { e = "out of memory"; return false; }
-        }
+        if (!alloc_image(pinned, e)) return false;
         std::memset(image, 0, wbytes);
         std::string er;
         bool ok = true;
@@ -341,6 +369,10 @@ struct CudaEncoder::Impl {
         };
         auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
         auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
+        auto mat = [&](size_t off, size_t s_off, const std::string& n, int64_t rows, int64_t cols) {
+            if (!rows8) b16(off, n, rows * cols);
+            else if (!m.int8_rows(n, rows, cols, (uint16_t*) (image + off), (float*) (image + s_off), er)) ok = false;
+        };
         if (hy4) {
             f32(o_wpatch, "v.patch_embd.weight", (int64_t) E * 768);
             f32(o_newline, "v.image_newline", proj);
@@ -372,8 +404,8 @@ struct CudaEncoder::Impl {
         if (hy4) {   // F32 convolutions in the file: the merge product's columns in merge order, bf16
             if (!hy4::merge_matrix(m, E, (uint16_t*) (image + o_wm0), er) || !hy4::out_matrix(m, E, proj, (uint16_t*) (image + o_wm2), er)) ok = false;
         } else {
-            b16(o_wm0, "mm.0.weight", (int64_t) 4 * E * 4 * E);
-            b16(o_wm2, "mm.2.weight", (int64_t) 4 * E * proj);
+            mat(o_wm0, o_sm0, "mm.0.weight", 4 * E, 4 * E);
+            mat(o_wm2, o_sm2, "mm.2.weight", proj, 4 * E);
         }
         for (int l = 0; ok && l < layers; ++l) {
             const std::string p = "v.blk." + std::to_string(l) + ".";
@@ -390,10 +422,10 @@ struct CudaEncoder::Impl {
                 }
             } else {
                 f32(y.bqkv, p + "attn_qkv.bias", 3 * E);
-                b16(y.wqkv, p + "attn_qkv.weight", (int64_t) 3 * E * E);
+                mat(y.wqkv, y.sqkv, p + "attn_qkv.weight", 3 * E, E);
             }
-            b16(y.wo, p + "attn_out.weight", (int64_t) E * E);
-            b16(y.wup, p + "ffn_up.weight", (int64_t) F * E); b16(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
+            mat(y.wo, y.so, p + "attn_out.weight", E, E);
+            mat(y.wup, y.sup, p + "ffn_up.weight", F, E); mat(y.wdown, y.sdown, p + "ffn_down.weight", E, F);
         }
         if (!ok) { e = er; release_image(); return false; }
         return true;
@@ -433,25 +465,7 @@ struct CudaEncoder::Impl {
             y.wup = take((size_t) F * E * 2); y.wdown = take((size_t) E * F * 2);
         }
         wbytes = cur;
-        release_image();
-        if (pinned) {
-            int img_dev = -1;
-            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
-            else { (void) cudaGetLastError(); image_device = -1; }
-            if (cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault) != cudaSuccess) {
-                (void) cudaGetLastError();
-                image = nullptr;
-                image_device = -1;
-                e = "cannot pin the encoder weights";
-                return false;
-            }
-            image_pinned = true;
-        } else {
-            image = (uint8_t*) std::malloc(wbytes);
-            image_pinned = false;
-            image_device = -1;
-            if (!image) { e = "out of memory"; return false; }
-        }
+        if (!alloc_image(pinned, e)) return false;
         std::memset(image, 0, wbytes);   // the merge products' biases stay zero
         std::string er;
         bool ok = true;
@@ -531,25 +545,7 @@ struct CudaEncoder::Impl {
         layer_bytes = (cur - o_layers) / (size_t) layers;
         pinned = true;   // the layers stream from here
         wbytes = cur;
-        release_image();
-        if (pinned) {
-            int img_dev = -1;
-            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
-            else { (void) cudaGetLastError(); image_device = -1; }
-            if (cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault) != cudaSuccess) {
-                (void) cudaGetLastError();
-                image = nullptr;
-                image_device = -1;
-                e = "cannot pin the encoder weights";
-                return false;
-            }
-            image_pinned = true;
-        } else {
-            image = (uint8_t*) std::malloc(wbytes);
-            image_pinned = false;
-            image_device = -1;
-            if (!image) { e = "out of memory"; return false; }
-        }
+        if (!alloc_image(pinned, e)) return false;
         std::memset(image, 0, wbytes);
         std::string er;
         bool ok = true;
@@ -619,6 +615,7 @@ struct CudaEncoder::Impl {
         wpatch = (float*) at(o_wpatch); wpatch2 = (float*) at(o_wpatch2); bpatch = (float*) at(o_bpatch); pos = (float*) at(o_pos);
         postw = (float*) at(o_postw); postb = (float*) at(o_postb); newline = (float*) at(o_newline); bm0 = (float*) at(o_bm0); bm2 = (float*) at(o_bm2);
         wm0 = (__nv_bfloat16*) at(o_wm0); wm2 = (__nv_bfloat16*) at(o_wm2);
+        sm0 = rows8 ? (float*) at(o_sm0) : nullptr; sm2 = rows8 ? (float*) at(o_sm2) : nullptr;
         wpatch16 = (__nv_bfloat16*) at(o_wpatch16); clsrow = (float*) at(o_cls);
         stdb = (float*) at(o_stdb); stds = (float*) at(o_stds);
         L.resize(pool ? 2 : layers);   // the pooled tower's two slots, laid out as its first layer
@@ -632,6 +629,8 @@ struct CudaEncoder::Impl {
             y.bqkv = (float*) at(o.bqkv); y.bo = (float*) at(o.bo); y.bup = (float*) at(o.bup); y.bdown = (float*) at(o.bdown);
             y.wqkv = (__nv_bfloat16*) at(o.wqkv); y.wo = (__nv_bfloat16*) at(o.wo);
             y.wup = (__nv_bfloat16*) at(o.wup); y.wdown = (__nv_bfloat16*) at(o.wdown);
+            auto s = [&](size_t off) { return rows8 ? (float*) at(off) : nullptr; };
+            y.sqkv = s(o.sqkv); y.so = s(o.so); y.sup = s(o.sup); y.sdown = s(o.sdown);
             y.ls1 = (float*) at(o.ls1); y.ls2 = (float*) at(o.ls2);
             y.apost = (float*) at(o.apost); y.fpost = (float*) at(o.fpost); y.qn = (float*) at(o.qn); y.kn = (float*) at(o.kn);
         }
@@ -740,27 +739,27 @@ struct CudaEncoder::Impl {
         for (int l = 0; l < layers; ++l) {
             const Layer& y = L[l];
             launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
-            if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
+            if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E, y.sqkv)) return false;
             if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, stream);
             else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream);
             launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
-            if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
+            if (!gemm_bf16(act, y.wo, g, n, E, E, y.so)) return false;
             launch_bias_residual(x, g, y.bo, n, E, stream);
             if (!host_tap("ffn_inp." + std::to_string(l), x, (size_t) n * E, false)) return false;
             launch_layernorm(x, y.ln2w, y.ln2b, act, n, E, eps, stream);
-            if (!gemm_bf16(act, y.wup, g, n, F, E)) return false;
+            if (!gemm_bf16(act, y.wup, g, n, F, E, y.sup)) return false;
             launch_bias_gelu(g, y.bup, act, n, F, stream);
-            if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
+            if (!gemm_bf16(act, y.wdown, g, n, E, F, y.sdown)) return false;
             launch_bias_residual(x, g, y.bdown, n, E, stream);
             if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * E, false)) return false;
         }
         if (hy4) launch_rmsnorm(x, postw, act, n, eps, stream);
         else launch_layernorm(x, postw, postb, act, n, E, eps, stream);
         if (!host_tap("post_ln", act, (size_t) n * E, true)) return false;
-        if (!gemm_bf16(act, wm0, g, m, 4 * E, 4 * E)) return false;
+        if (!gemm_bf16(act, wm0, g, m, 4 * E, 4 * E, sm0)) return false;
         if (hy4) launch_bias_gelu_erf(g, bm0, act, m, 4 * E, stream);
         else launch_bias_gelu(g, bm0, act, m, 4 * E, stream);
-        if (!gemm_bf16(act, wm2, g, m, proj, 4 * E)) return false;
+        if (!gemm_bf16(act, wm2, g, m, proj, 4 * E, sm2)) return false;
         if (hy4) launch_bias_copy_lines(g, bm2, newline, d_out, m, proj, ow, stream);
         else launch_bias_copy(g, bm2, d_out, m, proj, stream);
         out.resize((size_t) out_rows * proj);
@@ -948,6 +947,8 @@ bool CudaEncoder::encode_padded(const Image& img, std::vector<float>& out, const
 bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err) { return impl_->stage(mp, pinned, err); }
 bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
+bool CudaEncoder::weights_pinned() const { return impl_->image_pinned; }
+void CudaEncoder::set_fail_pinned_weights(bool fail) { impl_->fail_pinned_weights = fail; }
 size_t CudaEncoder::arena_bytes(int max_tokens) const { return impl_->arena_bytes(max_tokens); }
 bool CudaEncoder::attach(void* arena, size_t bytes, int max_tokens, std::string& err) {
     if (impl_->attach(arena, bytes, max_tokens, err)) return true;

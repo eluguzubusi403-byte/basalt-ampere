@@ -11,8 +11,8 @@
 //
 // One CTA per SM; the work is a queue of items in dependency order, handed on through counters in global memory
 // instead of kernel boundaries: 88 down items (the matrices' 8-bit rows over half-streams of the stream rows, each
-// forming R' and x itself), one up item per remaining CTA (its slice of w_up copied into shared memory by tensor
-// copies), 81 router items and the top-10 item.  A CTA claims items in order and waits only on earlier items, so the
+// forming R' and x itself), one up item per remaining CTA (its slice of w_up copied into shared memory), 81 router
+// items and the top-10 item.  A CTA claims items in order and waits only on earlier items, so the
 // read finishes even when other work holds some of the SMs.  The matrices are read from their 8-bit copies, so the
 // outputs are not the bf16 kernels' bits; every token's outputs are independent of the window width and its column.
 //
@@ -25,8 +25,11 @@
 namespace basalt::kernels {
 
 struct HcFusedArgs {
+    int n_embd = 2560;                  ///< n_embd (2560 or 2048)
+    int hc_lr = 320;                    ///< hc_lr (320 or 256)
+    int n_expert = 512;                 ///< router experts (512 or 256)
+    int k = 10;                         ///< routed experts per token (10 or 8)
     int T = 0;                          ///< tokens, 1..8; token t's rows at the fixed strides below
-    int n_embd = 2560;                  ///< the width: Flash-Next's, or 2048 (hc_lr 256, no router)
     const float* R = nullptr;           ///< [T][hc * n_embd]
     float* R_out = nullptr;             ///< == R for the in-place update
     bool apply = false;                 ///< fold the previous half's write
@@ -131,6 +134,8 @@ void hc8_dequant_bf16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, 
 void hc_fused_init();
 /// The current device runs the fused read (enough SMs for the role split); hc_fused_init ran there.
 bool hc_fused_supported();
+/// The fused read is built for one model shape; another takes the separate reads (fused_gr_read_multi and the router).
+bool hc_fused_shape_ok(int64_t n_embd, int64_t hc_lr, int64_t n_expert, int64_t k);
 /// Enqueue the read on `stream` (a PdlScope applies).  Aborts on invalid arguments.
 void hc_fused_read(const HcFusedArgs& a, void* stream);
 /// The bench only: per-CTA phase times (globaltimer ns) into dbg[nb][16]: start, after the dependency wait, down/up

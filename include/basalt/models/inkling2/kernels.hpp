@@ -148,6 +148,10 @@ struct AttnArgs {
     void* q8 = nullptr;                ///< set: the (gated) output also as q8_1 blocks, [rows][kHeads * kHeadDim / 32]
     Segments seg;                      ///< a batch window's: each segment's caches
     int64_t min_full_keys = 0;          ///< proven lower bound for all rows, or zero; skips the shallow split launch
+    /// set (full cache, one conversation): row r reads only the 4-position key blocks sel[r * sel_k ..] lists (the first
+    /// min(sel_k, (pos + 1) / 4) entries) and its positions past its last whole block (qsa_kernels.hpp)
+    const int32_t* sel = nullptr;
+    int sel_k = 0;
 };
 /// The kernels' shared-memory opt-ins are per device (a layer split runs them on two cards): the current device's index
 /// into their flags, below kOptInDevices.
@@ -332,9 +336,7 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream);
 void decode_prepare(const AttnPrep& a, int rows, void* stream);
 
 /// A decode window's attention from its projections: decode_prepare(pa) then attention_decode(a) into a.q8 (which must be
-/// set; a's q, r and sink are pa's outputs), the same bits. A window of up to 3 rows whose keys split in at most 8 slices
-/// (max_keys up to 1024) runs as one kernel: a cluster of blocks a row and key/value head prepares, attends and merges. A
-/// batch window (pa.seg and a.seg set alike) keeps the two calls.
+/// set; a's q, r and sink are pa's outputs).
 void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t max_keys, void* scratch, void* stream);
 
 /// After the attention's output projection: its convolution over `o` (the ring for the positions before the window) plus
@@ -416,5 +418,12 @@ void experts_finish(const ExpertCall& e, const MoeFinish& f, int rows, void* str
 
 /// x = cap * tanh(x / cap) over rows of n values (row stride ld).
 void softcap(float* x, int rows, int n, int64_t ld, float cap, void* stream);
+
+/// LoopCD over n values of two pairs: a += omega * (a - fa), b += omega * (b - fb).
+void loopcd(float* a, const float* fa, float* b, const float* fb, int64_t n, float omega, void* stream);
+
+/// LoopCD-Logits over rows of n logits (row stride ld): z += w * (z - z1) on the tokens with p >= 0.1 p_max of softmax(z),
+/// every other token set to -1e30; adaptive: w scaled by 1 - (p1 - p2), the margin of the two largest probabilities.
+void loopcd_logits(float* z, const float* z1, int rows, int n, int64_t ld, float w, bool adaptive, void* stream);
 
 }  // namespace basalt::models::inkling2

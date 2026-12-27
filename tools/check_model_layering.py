@@ -6,8 +6,8 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-MODELS = ("qwen4exp", "deepseek41", "qwen35", "hy4flash", "inkling2", "ernie55", "glm5next")
-NAMES = re.compile(r"qwen4exp|deepseek41|hy4flash|inkling2|ernie55|glm5next|Inkling|Hy4-flash|Flash-Next|DeepSeek|Qwen3\.8|ERNIE-5\.5|\b(248044|248045|248046|248056|248058|248059|248320)\b")
+MODELS = ("qwen4exp", "deepseek41", "qwen35", "hy4flash", "hy4", "gigachat4", "inkling2", "ernie55", "glm5next", "mistral5", "museglimmer")
+NAMES = re.compile(r"qwen4exp|deepseek41|hy4flash|inkling2|ernie55|glm5next|mistral5|museglimmer|Mistral 5|Inkling|Hy4-flash|Flash-Next|DeepSeek|Qwen3\.8|ERNIE-5\.5|\b(248044|248045|248046|248056|248058|248059|248320)\b")
 status = 0
 
 
@@ -27,8 +27,21 @@ def statements(text, verb):
             yield words[0], words[1:]
 
 
-files = [ROOT / "CMakeLists.txt"] + sorted(ROOT.glob("src/models/*/**/*.cmake")) + sorted(ROOT.glob("src/models/*/*.cmake"))
+files = [ROOT / "CMakeLists.txt"] + sorted(ROOT.glob("cmake/*.cmake")) + sorted(ROOT.glob("src/models/*/**/*.cmake")) + sorted(ROOT.glob("src/models/*/*.cmake"))
 text = "\n".join(f.read_text(encoding="utf-8") for f in dict.fromkeys(files))
+
+
+def tree_files(*dirs):
+    """The files under dirs, as paths relative to ROOT: git's list in a checkout (untracked files stay out), else
+    what is on disk, as in a release archive. A tree unpacked inside another repository is no checkout of its own."""
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=ROOT, capture_output=True, text=True,
+                             check=True)
+    except (OSError, subprocess.CalledProcessError):
+        top = None
+    if top is not None and pathlib.Path(top.stdout.strip()).resolve() == ROOT:
+        return subprocess.check_output(["git", "ls-files", *dirs], cwd=ROOT, text=True).split()
+    return sorted(p.relative_to(ROOT).as_posix() for d in dirs for p in (ROOT / d).rglob("*") if p.is_file())
 
 
 def owner(target):
@@ -65,7 +78,7 @@ for name, words in statements(text, "target_link_libraries"):
     bad = [w for w in words if owner(w) and owner(w) != who]
     fail("target " + name + " links another model's library", bad)
 
-tracked = subprocess.check_output(["git", "ls-files", "src", "include"], cwd=ROOT, text=True).split()
+tracked = tree_files("src", "include")
 hits = []
 for f in tracked:
     if f.startswith(("src/models/", "include/basalt/models/")) or not f.endswith((".cpp", ".hpp", ".cu", ".cuh", ".h", ".inc")):
@@ -78,16 +91,24 @@ fail("shared code names a model or its token ids", hits)
 # A model's widths in shared code: what a name check cannot see. Each allowed file says why.
 WIDTHS = re.compile(r"\b(2560|10240|1382400|1,382,400)\b|\bFF = 640\b|\b48 ?[x*] ?512\b")
 WIDTH_OK = {
-    "include/basalt/program/options.hpp": "2560 MiB, a RAM floor",
-    "src/program/cli/help.cpp": "2560 MiB, a RAM floor",
+    "include/basalt/model/flag_defaults.hpp": "2560 MiB, a RAM floor",
+    "src/program/cli/flag_help.inc": "2560 MiB, a RAM floor",
     "src/kernels/cuda/gu2.cuh": "a shared kernel's instance for this width; other widths take the other path",
     "include/basalt/kernels/q80p.cuh": "the Q8_0 head screen's instance for this row width; other widths are refused",
     "src/kernels/cuda/gdn_window.cu": "the block widths the GDN window kernel is instantiated for; others are refused",
     "src/prefill/moe_fp4.cu": "the row widths the FP4 quantizer is instantiated for; others are refused",
+    "src/prefill/moe_fp4_common.cuh": "the row widths the FP4 quantizer is instantiated for; others are refused",
+    "src/prefill/moe_fp4_quant.cuh": "the row widths the FP4 quantizer is instantiated for; others are refused",
     "src/prefill/moe_mmq.cu": "the Q2_0 blob layout of that format's instance",
     "include/basalt/prefill/moe_mmq.hpp": "the Q2_0 blob layout of that format's instance",
     "include/basalt/kernels/cpu/expert.hpp": "the capacity of the Q8_1 activation block, not a model width",
     "src/kernels/cpu/kq_avx2.cpp": "a loop bound in a comment",
+    # Amperite's MS (trellis) kernels: they hold the expert shapes they are instantiated for. They move under
+    # src/models/ in step 3 of the overlay plan (amperite/README.md); remove these four lines then.
+    "include/basalt/kernels/cpu/native_expert.hpp": "TEMPORARY (overlay step 3): the largest native activation, sized for the MS expert shape",
+    "include/basalt/kernels/ms_kernels.hpp": "TEMPORARY (overlay step 3): the MS expert shape in a comment",
+    "src/kernels/cuda/ms_experts.cu": "TEMPORARY (overlay step 3): the MS expert shapes the grouped kernel is instantiated for",
+    "src/kernels/cuda/ms_mmvq.cu": "TEMPORARY (overlay step 3): the MS expert shape of the GEMV instance",
 }
 hits = []
 for f in tracked:
@@ -100,13 +121,13 @@ for f in tracked:
             hits.append(f"{f}:{n}: {line.strip()[:100]}")
 fail("shared code holds a model's width", hits)
 
-py = subprocess.check_output(["git", "ls-files", "serve"], cwd=ROOT, text=True).split()
+py = tree_files("serve")
 hits = []
 for f in py:
     if not f.endswith(".py") or f.startswith(("serve/models/", "serve/tests/")):
         continue
     for n, line in enumerate((ROOT / f).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-        if re.search(r"qwen4exp|deepseek41|glm5next|\b24804[456]\b", line):
+        if re.search(r"qwen4exp|glm5next|\b24804[456]\b", line):
             hits.append(f"{f}:{n}: {line.strip()[:100]}")
 fail("the server names a model outside serve/models", hits)
 sys.exit(status)

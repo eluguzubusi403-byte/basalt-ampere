@@ -13,8 +13,8 @@ static_assert(kPkSyncSpans + 64 <= kPkSyncWords, "sync words");
 
 struct PkShared {
     alignas(16) uint32_t grid[2048];
-    alignas(16) block_q8_1 hq[kDmMaxEnt * 20];     // one group's SwiGLU rows (n_ff == 640)
-    alignas(16) float out[kDmMaxEnt * kPkSpan];    // one down item's rows per entry
+    alignas(16) block_q8_1 hq[kDmTileEnt * 20];     // one group's SwiGLU rows (n_ff == 640)
+    alignas(16) float out[kDmTileEnt * kPkSpan];    // one down item's rows per entry
     alignas(16) int32_t key[kDmCap];
     int32_t ids[kDmCap], kind[kDmCap], first[kDmCap], cnt[kDmCap], gstart[kDmCap], gidx[kDmCap], pos[kDmCap];
     int32_t start[kDmCap + 1], tok[kDmCap], dst[kDmCap];
@@ -208,7 +208,6 @@ __global__ void __launch_bounds__(256, 2) pk_moe_kernel(PkMoeArgs a, NativeExper
         }
     }
     if (tr) { pk_tmax(tr, PK_T_BLOCK_END); pk_tmin(tr, PK_T_BLOCK_END_MIN); }
-    pdl_trigger();   // the next layer's read may start on the SMs this launch leaves (every shared-row wait is past)
     // the last block to arrive zeroes the counters for the next launch
     __syncthreads();
     if (tid == 0) {
@@ -260,7 +259,7 @@ void pk_moe_experts(const NativeExpertLayout& L, const PkMoeArgs& a, void* scrat
     float* gate = (float*) scratch;
     float* up = gate + (size_t) kDmCap * L.n_ff;
     const int n = a.n_tok * a.k;
-    if (n > kDmCap || a.k != 10 || a.n_tok < 1 || L.up_type != L.gu_type) {
+    if (n > kDmCap || a.k != 10 || a.n_tok < 1 || a.n_tok > kDmTileEnt || L.up_type != L.gu_type) {
         basalt::log::error("basalt", "pk_moe_experts: %d tokens, k %d, gate %d / up %d", a.n_tok, a.k, L.gu_type,
                            L.up_type);
         std::exit(1);
@@ -272,7 +271,7 @@ void pk_moe_experts(const NativeExpertLayout& L, const PkMoeArgs& a, void* scrat
 #define PK_GO(TG, TD) \
     case TG * 100 + TD: { \
         const int blocks = std::max(1, std::min(items, pk_moe_blocks<TG, TD>())); \
-        launch_dependent(pk_moe_kernel<TG, TD>, dim3((unsigned) blocks), s, a, L, gate, up); \
+        pk_moe_kernel<TG, TD><<<blocks, 256, 0, s>>>(a, L, gate, up); \
         done = true; \
         break; \
     }

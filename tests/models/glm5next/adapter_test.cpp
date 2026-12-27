@@ -99,13 +99,19 @@ int main() {
     // What the start reads: the split function, the tokens, and the cards the model asks for.
     check(ad.pretokenizer().split == &program::tokenizer::pretok_glm4, "the pre-tokenizer is the glm4 split");
     check(std::strcmp(ad.pretokenizer().name, "glm4") == 0, "named as the checkpoint names it");
+    check(ad.pretokenizer().ignore_merges, "glm4 pre-tokenizer uses ignore_merges");
+    const auto pres = ad.pretokenizers();
+    check(pres.size() == 2 && std::strcmp(pres[0].name, "glm4") == 0 &&
+              pres[0].split == &program::tokenizer::pretok_glm4 && pres[0].ignore_merges &&
+              std::strcmp(pres[1].name, "glm5") == 0 &&
+              pres[1].split == &program::tokenizer::pretok_glm4 && pres[1].ignore_merges,
+          "pretokenizers() registers both glm4 and glm5 with pretok_glm4 and ignore_merges");
     const model::TokenNames n = ad.token_names();
     check(n.eos.size() == 3 && n.eos[0] == "<|endoftext|>" && n.eos[1] == "<|user|>" && n.eos[2] == "<|observation|>",
           "the end tokens are the checkpoint's three eos ids");
     check(n.turn == "<|assistant|>" && n.reply_role.empty(), "the model's own turn token opens its reply");
     const program::GpuModes m = ad.gpu_modes();
     check(m.peer == 2 && m.split == 0 && m.tensor == 0, "the main card and one peer that holds experts");
-    check(m.peer_ada, "an Ada card can be that peer, whose kernels -DPEER_ADA=ON builds for sm_89");
 
     test_grammar(ad);
 

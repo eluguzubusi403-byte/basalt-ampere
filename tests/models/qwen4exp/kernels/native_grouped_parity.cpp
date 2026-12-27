@@ -17,6 +17,8 @@
 //
 // Random bytes are valid codes for every format here (every grid index is in range); only the fp16 block scales are
 // set, small enough that the SwiGLU outputs keep a finite fp16 q8_1 scale.
+// Every grouped call in check() also reruns with native_grouped_set_dependents(false); the plain launch must match
+// the dependent launch bit for bit over the same plan and rows.
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -74,13 +76,14 @@ const char* name_of(int t) {
         case 14: return "Q6_K";
         case 7: return "Q5_1";
         case 6: return "Q5_0";
+        case 2: return "Q4_0";
         case 8: return "Q8_0";
         case 40: return "NVFP4";
         case 46: return "MXFP8";
         default: return "?";
     }
 }
-int block_values(int t) { return t == 20 || t == 7 || t == 6 || t == 8 ? 32 : t == 42 || t == 40 ? 64 : t == 46 ? 128 : 256; }
+int block_values(int t) { return t == 20 || t == 7 || t == 6 || t == 2 || t == 8 ? 32 : t == 42 || t == 40 ? 64 : t == 46 ? 128 : 256; }
 // NVFP4 experts end in {s_gate, s_up, s_down, 0}: FP32 scales in 0.5 .. 2
 void append_nvfp4_tail(std::vector<uint8_t>& b, std::mt19937& rng) {
     std::uniform_real_distribution<float> u(0.5f, 2.0f);
@@ -290,7 +293,8 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
             for (const uint32_t v : ref) w += v != 0xFFFFFFFFu;
             written += w;
             for (const int64_t gy : {(int64_t) 0, (int64_t) 1, (int64_t) 2, (int64_t) 3, (int64_t) 4, (int64_t) S.cap + 3}) {
-                const auto got = S.result(false, gy, (calls & 1) ? 0x7F : 0x00, s);
+                const int junk = (calls & 1) ? 0x7F : 0x00;
+                const auto got = S.result(false, gy, junk, s);
                 ++calls;
                 size_t diff = 0;
                 for (size_t i = 0; i < ref.size(); ++i) diff += ref[i] != got[i];
@@ -298,6 +302,17 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
                     std::printf("  %-8s/%-7s base %d, %d groups, grid_groups %lld: %zu of %zu floats differ (max rel "
                                 "%.3g)  FAIL\n", name_of(gu), name_of(dt), base, ng, (long long) gy, diff, ref.size(),
                                 max_rel(ref, got));
+                    ++bad;
+                }
+                // the plain grouped launch (no programmatic dependents) must match the dependent one bit for bit
+                const bool dep_prev = k::native_grouped_set_dependents(false);
+                const auto plain = S.result(false, gy, junk, s);
+                k::native_grouped_set_dependents(dep_prev);
+                size_t pdiff = 0;
+                for (size_t i = 0; i < ref.size(); ++i) pdiff += got[i] != plain[i];
+                if (pdiff) {
+                    std::printf("  %-8s/%-7s base %d, %d groups, grid_groups %lld: dependents off differs in %zu floats  FAIL\n",
+                                name_of(gu), name_of(dt), base, ng, (long long) gy, pdiff);
                     ++bad;
                 }
             }
@@ -611,10 +626,10 @@ void bench_wide(cudaStream_t s, std::mt19937& rng, int R, int type, int phase) {
 // route to top-10 experts drawn from a pool of `pool` (so about `pool` distinct experts a window), 48 layers each with its
 // own copies of the pool's blobs.  Checks every layer's rows bitwise against native_expert_grouped on the plan the glue
 // wrote, then times the 48 calls in a graph.  The launches cover n_ff 640 and the down formats IQ4_NL / Q2_0
-// (dec_moe_formats_ok); any other shape is refused.
+// (dec_moe_formats_ok); NVFP4 2048 x 512 is covered too. Any other shape is refused.
 void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T, int pool, int rounds,
-                bool mess = false, int up = -1) {
-    const int64_t H = 2560;
+                bool mess = false, int up = -1, int64_t hidden = 2560) {
+    const int64_t H = hidden;
     if (!k::dec_moe_formats_ok(gu, dt, H, ff, up)) {
         std::printf("glue %s/%s ff %d: not a shape the glue launches cover  FAIL\n", name_of(gu), name_of(dt), ff);
         ++g_fail;
@@ -738,6 +753,8 @@ void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T
 
 }  // namespace
 
+constexpr int kGlueBenchRows = 12;   // the window rows the glue bench times (1 .. this)
+
 int main(int argc, char** argv) {
     bool do_bench = false, gu2 = false, do_glue = false, glue_one = false;
     int glue_t = 3, glue_pool = 22, wide = 0, wide_type = 40, wide_phase = 0;
@@ -788,18 +805,20 @@ int main(int argc, char** argv) {
         } else {   // every format pair the launches cover, every window width
             for (int gu : {16, 17, 18, 21, 22, 42})
                 for (int dt : {20, 42, 6})
-                    for (int T = 1; T <= k::kVerifyDmMaxT; ++T) glue_bench(s, rng, gu, dt, 640, T, glue_pool, 20);
-            for (int T = 1; T <= k::kVerifyDmMaxT; ++T) glue_bench(s, rng, 21, 20, 640, T, glue_pool, 20, true);   // odd ids
+                    for (int T = 1; T <= kGlueBenchRows; ++T) glue_bench(s, rng, gu, dt, 640, T, glue_pool, 20);
+            for (int T = 1; T <= kGlueBenchRows; ++T) glue_bench(s, rng, 21, 20, 640, T, glue_pool, 20, true);   // odd ids
             // a layer of IQ2_S gate with IQ2_XXS up (UD-IQ1_S)
-            for (int T = 1; T <= k::kVerifyDmMaxT; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
+            for (int T = 1; T <= kGlueBenchRows; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
+            for (int T : {1, 3, 8, 12}) glue_bench(s, rng, 40, 40, 512, T, glue_pool, 20, false, -1, 2048);
         }
         std::printf("native_grouped_parity: %d failures\n", g_fail);
         return g_fail ? 1 : 0;
     }
     for (int gu : {16, 17, 18, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 8})        // GU_FMTS
-        for (int dt : {20, 23, 42, 7, 6, 8, 10, 11, 13, 18}) check(gu, dt, 512, 256, s, rng);   // D_FMTS; 256-value blocks: n_ff % 256
+        for (int dt : {20, 23, 42, 7, 6, 2, 8, 10, 11, 13, 18}) check(gu, dt, 512, 256, s, rng);   // D_FMTS; 256-value blocks: n_ff % 256
     check(14, 8, 2560, 640, s, rng);                                    // Q6_K gate/up, a model's shape
     for (int gu : {22, 18, 23}) check(gu, 6, 2560, 640, s, rng);        // Q5_0 down at a model's shape
+    check(11, 2, 2560, 640, s, rng);                                    // Q3_K gate/up, Q4_0 down at a model's shape
     for (int dt : {10, 11, 18, 22, 16, 17, 19}) check(19, dt, 5120, 2304, s, rng);   // 5120 x 2304 experts: IQ1_S gate/up, K-quant / i-quant down
     for (int gu : {16, 17, 18, 21, 22, 42}) check(gu, 10, 5120, 2304, s, rng);   // the gate/up pair kernel at 5120-value rows
     check(40, 40, 512, 256, s, rng);                                    // NVFP4: its own pair, with the scale tail

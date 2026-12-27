@@ -6,9 +6,11 @@
 #include <cmath>
 #include <cstring>
 #include <thread>
+#include <utility>
 
 #include "basalt/platform/compiler.hpp"
 
+#include "cpu_pool.hpp"
 #include "gemm_cpu.hpp"
 #include "hy4_weights.hpp"
 
@@ -18,15 +20,9 @@ namespace {
 
 float f16_round(float x) { return platform::f16_round(x); }
 
-void parallel_for(int threads, int n, const std::function<void(int, int)>& fn) {
-    threads = std::max(1, std::min(threads, n));
-    if (threads == 1) { fn(0, n); return; }
-    std::vector<std::thread> ts;
-    for (int t = 0; t < threads; ++t) {
-        const int a = (int) ((int64_t) n * t / threads), b = (int) ((int64_t) n * (t + 1) / threads);
-        ts.emplace_back([=, &fn] { fn(a, b); });
-    }
-    for (auto& t : ts) t.join();
+template <class Fn>
+void parallel_for(int threads, int n, Fn&& fn) {
+    vision_parallel_for(n, threads, std::forward<Fn>(fn));
 }
 
 float gelu_erf(float x) { return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f)); }
@@ -72,7 +68,12 @@ void attend_all(const float* qkv, int n, int E, int H, float kq, std::vector<flo
             }
     });
     parallel_for(T, H * nqb, [&](int a0, int a1) {
-        std::vector<float> qc((size_t) QB * D), sc((size_t) QB * n), oc((size_t) QB * D);
+        const size_t qd_need = static_cast<size_t>(QB) * D;
+        const size_t sc_need = static_cast<size_t>(QB) * n;
+        thread_local std::vector<float> qc, sc, oc;
+        if (qc.size() < qd_need) qc.resize(qd_need);
+        if (sc.size() < sc_need) sc.resize(sc_need);
+        if (oc.size() < qd_need) oc.resize(qd_need);
         for (int a = a0; a < a1; ++a) {
             const int hd = a / nqb, q0 = (a % nqb) * QB, rows = std::min(QB, n - q0);
             for (int r = 0; r < rows; ++r) std::memcpy(&qc[(size_t) r * D], &qkv[(size_t) (q0 + r) * 3 * E + hd * D], D * sizeof(float));
@@ -94,6 +95,19 @@ void attend_all(const float* qkv, int n, int E, int H, float kq, std::vector<flo
 
 }  // namespace
 
+namespace {
+
+// y[row][c] *= s[c]: an int8 matrix's row scales on its product; no s: a bf16 matrix
+void scale_cols(float* y, const float* s, int rows, int cols, int threads) {
+    if (!s) return;
+    parallel_for(threads, rows, [&](int r0, int r1) {
+        for (int r = r0; r < r1; ++r)
+            for (int c = 0; c < cols; ++c) y[(size_t) r * cols + c] *= s[c];
+    });
+}
+
+}  // namespace
+
 bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_quirks, std::string& err) {
     mp_ = nullptr;
     layers_.clear();
@@ -104,6 +118,7 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
     cls_row_.clear();
     bpatch_ = pos_ = postw_ = postb_ = bm0_ = bm2_ = newline_ = nullptr;
     wm0_ = wm2_ = nullptr;
+    sm0_ = sm2_ = nullptr;
     hy4_ = false;
     cls_ = false;
     edge_ = 48;
@@ -124,6 +139,16 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
     hy4_ = mp.projector() == "hy_v4_flash";
     auto f32 = [&](const std::string& n, int64_t e) { const auto* t = mp.need(n, 0, e, err); return t ? (const float*) t->data : nullptr; };
     auto b16 = [&](const std::string& n, int64_t e) { const auto* t = mp.need(n, 30, e, err); return t ? (const uint16_t*) t->data : nullptr; };
+    const TensorRef* first = mp.find("v.blk.0.attn_qkv.weight");
+    const bool int8 = !hy4_ && first && first->type == 24;   // the file's linear weights: int8 rows, else bf16
+    auto mat = [&](const std::string& n, int64_t rows, int64_t cols, const float*& s) -> const uint16_t* {
+        if (!int8) return b16(n, rows * cols);
+        own_w_.emplace_back((size_t) (rows * cols));
+        own_b_.emplace_back((size_t) rows);
+        if (!mp.int8_rows(n, rows, cols, own_w_.back().data(), own_b_.back().data(), err)) return nullptr;
+        s = own_b_.back().data();
+        return own_w_.back().data();
+    };
     const float *w0 = f32("v.patch_embd.weight", E * 768), *w1 = hy4_ ? w0 : f32("v.patch_embd.weight.1", E * 768);
     bpatch_ = f32("v.patch_embd.bias", E);
     if (hy4_) {
@@ -151,8 +176,8 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
         wm0_ = own_w_[0].data();
         wm2_ = own_w_[1].data();
     } else {
-        wm0_ = b16("mm.0.weight", 4 * E * 4 * E);
-        wm2_ = b16("mm.2.weight", 4 * E * h.proj);
+        wm0_ = mat("mm.0.weight", 4 * E, 4 * E, sm0_);
+        wm2_ = mat("mm.2.weight", h.proj, 4 * E, sm2_);
     }
     if (!w0 || !w1 || !bpatch_ || !pos_ || !postw_ || !postb_ || !bm0_ || !bm2_ || !wm0_ || !wm2_) return false;
     wpatch_.resize((size_t) E * 768);
@@ -190,10 +215,10 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
         L.bo = f32(p + "attn_out.bias", E);
         L.bup = f32(p + "ffn_up.bias", F);
         L.bdown = f32(p + "ffn_down.bias", E);
-        if (!hy4_) L.wqkv = b16(p + "attn_qkv.weight", 3 * E * E);
-        L.wo = b16(p + "attn_out.weight", E * E);
-        L.wup = b16(p + "ffn_up.weight", F * E);
-        L.wdown = b16(p + "ffn_down.weight", E * F);
+        if (!hy4_) L.wqkv = mat(p + "attn_qkv.weight", 3 * E, E, L.sqkv);
+        L.wo = mat(p + "attn_out.weight", E, E, L.so);
+        L.wup = mat(p + "ffn_up.weight", F, E, L.sup);
+        L.wdown = mat(p + "ffn_down.weight", E, F, L.sdown);
         if (!L.ln1w || !L.ln1b || !L.ln2w || !L.ln2b || !L.bqkv || !L.bo || !L.bup || !L.bdown || !L.wqkv || !L.wo ||
             !L.wup || !L.wdown)
             return false;
@@ -285,6 +310,7 @@ bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vec
         const Layer& L = layers_[l];
         layer_norm(x.data(), L.ln1w, L.ln1b, h.data(), n, E, hp.eps, T);
         gemm_bf16w(h.data(), L.wqkv, qkv.data(), n, 3 * E, E, T, round_);
+        scale_cols(qkv.data(), L.sqkv, n, 3 * E, T);
         parallel_for(T, n, [&](int t0, int t1) {
             for (int t = t0; t < t1; ++t) {
                 float* r = &qkv[(size_t) t * 3 * E];
@@ -303,6 +329,7 @@ bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vec
         });
         attend_all(qkv.data(), n, E, H, kq, attk, attv, att.data(), T);
         gemm_bf16w(att.data(), L.wo, tmp.data(), n, E, E, T, round_);
+        scale_cols(tmp.data(), L.so, n, E, T);
         parallel_for(T, n, [&](int t0, int t1) {
             for (int t = t0; t < t1; ++t)
                 for (int c = 0; c < E; ++c) x[(size_t) t * E + c] += tmp[(size_t) t * E + c] + L.bo[c];
@@ -310,17 +337,32 @@ bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vec
         if (tap) tap("ffn_inp." + std::to_string(l), x.data(), x.size());
         layer_norm(x.data(), L.ln2w, L.ln2b, h.data(), n, E, hp.eps, T);
         gemm_bf16w(h.data(), L.wup, ffn.data(), n, F, E, T, round_);
-        parallel_for(T, n, [&](int t0, int t1) {
-            for (int t = t0; t < t1; ++t)
-                for (int c = 0; c < F; ++c) ffn[(size_t) t * F + c] += L.bup[c];
-        });
-        if (tap) tap("ffn_up_b." + std::to_string(l), ffn.data(), ffn.size());
-        parallel_for(T, n, [&](int t0, int t1) {
-            for (int t = t0; t < t1; ++t)
-                for (int c = 0; c < F; ++c) ffn[(size_t) t * F + c] = f16_ ? gelu_f16(ffn[(size_t) t * F + c]) : gelu_exact(ffn[(size_t) t * F + c]);
-        });
-        if (tap) tap("ffn_gelu." + std::to_string(l), ffn.data(), ffn.size());
+        scale_cols(ffn.data(), L.sup, n, F, T);
+        if (tap) {
+            parallel_for(T, n, [&](int t0, int t1) {
+                for (int t = t0; t < t1; ++t)
+                    for (int c = 0; c < F; ++c) ffn[(size_t) t * F + c] += L.bup[c];
+            });
+            tap("ffn_up_b." + std::to_string(l), ffn.data(), ffn.size());
+            parallel_for(T, n, [&](int t0, int t1) {
+                for (int t = t0; t < t1; ++t)
+                    for (int c = 0; c < F; ++c) ffn[(size_t) t * F + c] = f16_ ? gelu_f16(ffn[(size_t) t * F + c]) : gelu_exact(ffn[(size_t) t * F + c]);
+            });
+            tap("ffn_gelu." + std::to_string(l), ffn.data(), ffn.size());
+        } else {
+            parallel_for(T, n, [&](int t0, int t1) {
+                for (int t = t0; t < t1; ++t) {
+                    float* row = &ffn[(size_t) t * F];
+                    if (f16_) {
+                        for (int c = 0; c < F; ++c) row[c] = gelu_f16(row[c] + L.bup[c]);
+                    } else {
+                        for (int c = 0; c < F; ++c) row[c] = gelu_exact(row[c] + L.bup[c]);
+                    }
+                }
+            });
+        }
         gemm_bf16w(ffn.data(), L.wdown, tmp.data(), n, E, F, T, round_);
+        scale_cols(tmp.data(), L.sdown, n, E, T);
         if (tap) tap("ffn_down." + std::to_string(l), tmp.data(), tmp.size());
         parallel_for(T, n, [&](int t0, int t1) {
             for (int t = t0; t < t1; ++t)
@@ -329,13 +371,15 @@ bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vec
         if (tap) tap("layer_out." + std::to_string(l), x.data(), x.size());
     }
     if (hy4_) {
-        for (int t = 0; t < n; ++t) {
-            const float* xr = &x[(size_t) t * E];
-            double sq = 0;
-            for (int i = 0; i < E; ++i) sq += (double) xr[i] * xr[i];
-            const float inv = 1.0f / sqrtf((float) (sq / E) + hp.eps);
-            for (int i = 0; i < E; ++i) h[(size_t) t * E + i] = xr[i] * inv * postw_[i];
-        }
+        parallel_for(T, n, [&](int t0, int t1) {
+            for (int t = t0; t < t1; ++t) {
+                const float* xr = &x[(size_t) t * E];
+                double sq = 0;
+                for (int i = 0; i < E; ++i) sq += (double) xr[i] * xr[i];
+                const float inv = 1.0f / sqrtf((float) (sq / E) + hp.eps);
+                for (int i = 0; i < E; ++i) h[(size_t) t * E + i] = xr[i] * inv * postw_[i];
+            }
+        });
     } else {
         layer_norm(x.data(), postw_, postb_, h.data(), n, E, hp.eps, T);
     }
@@ -343,6 +387,7 @@ bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vec
     const int m = n / 4, P = hp.proj;
     std::vector<float> mid((size_t) m * 4 * E);
     gemm_bf16w(h.data(), wm0_, mid.data(), m, 4 * E, 4 * E, T, round_);
+    scale_cols(mid.data(), sm0_, m, 4 * E, T);
     parallel_for(T, m, [&](int t0, int t1) {
         for (int t = t0; t < t1; ++t)
             for (int c = 0; c < 4 * E; ++c) {
@@ -352,8 +397,11 @@ bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vec
     });
     out.resize((size_t) m * P);
     gemm_bf16w(mid.data(), wm2_, out.data(), m, P, 4 * E, T, round_);
-    for (int t = 0; t < m; ++t)
-        for (int c = 0; c < P; ++c) out[(size_t) t * P + c] += bm2_[c];
+    scale_cols(out.data(), sm2_, m, P, T);
+    parallel_for(T, m, [&](int t0, int t1) {
+        for (int t = t0; t < t1; ++t)
+            for (int c = 0; c < P; ++c) out[(size_t) t * P + c] += bm2_[c];
+    });
     if (hy4_) {   // each line of gx / 2 merged rows is followed by the newline row
         const int ow = gx / 2, lines = m / ow;
         std::vector<float> lined((size_t) (m + lines) * P);

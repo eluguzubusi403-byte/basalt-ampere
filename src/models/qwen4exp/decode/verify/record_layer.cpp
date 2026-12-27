@@ -1,7 +1,6 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
-#include "basalt/core/device.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -13,7 +12,6 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
-#include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -30,7 +28,6 @@
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
-#include "basalt/kernels/launch_marks.hpp"
 #include <algorithm>
 #include <exception>
 #include <string>
@@ -85,7 +82,6 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         const bool ple_fork = !v_.prof_on_ && pside != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
         if (ple_side) {
             cudaStreamWaitEvent(cs, v_.ev_ple_join_, 0);
-            ple_open = false;
         } else {
             try {
                 if (ple_fork) {
@@ -134,7 +130,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     };
     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         HcFusedArgs h;
-        h.n_embd = (int) N;
+        h.n_embd = (int) N; h.hc_lr = (int) g.hc_lr; h.n_expert = (int) NE; h.k = (int) K;
         h.T = n; h.R = Rt(0); h.R_out = Rt(0); h.apply = apply;
         h.bo_prev = v_.bo_; h.inj_prev = inj_prev;
         h.w_norm = (const float*) wn[half]->data; h.w_down = (const uint16_t*) wd[half]->data;
@@ -159,47 +155,6 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // window CUDA0 runs the whole layer and the doorbell only passes
     const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);
     const bool gs_split = gs_ring && !v_.batch_rec_;
-    // a GDN layer's middle as one persistent kernel (mid_chain.hpp) between the layer's two hc reads: the qkv + z pair,
-    // the recurrence and the output projection, bitwise the kernels it replaces
-    bool mid_ok = false;
-    MidChainArgs ma;
-    if (dec_hc && read_q8 && !is_qsa_layer(g, l) && !v_.prof_on_ && !v_.batch_rec_ && !gs_split &&
-        n <= v_.mid_max_t_ && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
-        const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"),
-                        *wout = v.get("ssm_out.weight"), *wa = v.get("ssm_alpha.weight"),
-                        *wb = v.get("ssm_beta.weight"), *wc = v.get("ssm_conv1d.weight"),
-                        *wnm = v.get("ssm_norm.weight"), *wdt = v.get("ssm_dt.bias"), *wsa = v.get("ssm_a");
-        if (wqkv && wg && wout && wa && wb && wc && wnm && wdt && wsa && wqkv->native_data && wg->native_data &&
-            wout->native_data && dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
-            dense_tc_supported(wout->native_type, (int) ZV) &&
-            dense_tc_type_on(wout->native_type)) {
-            const int64_t gi = gdn_idx[(size_t) l];
-            ma.T = n;
-            ma.xq = v_.xq_;
-            ma.wq = wqkv->native_data; ma.wz = wg->native_data; ma.wo = wout->native_data;
-            ma.type_q = wqkv->native_type; ma.type_z = wg->native_type; ma.type_o = wout->native_type;
-            DecRecArgs& ra = ma.rec;
-            ra.state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
-            ra.qkv = v_.qkv_L_ + (size_t) gi * MT * C; ra.conv_w = (const float*) wc->data; ra.x = v_.mixed_;
-            ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
-            ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
-            ra.gamma = (const float*) wnm->data; ra.h = v_.h_L_ + (size_t) gi * MT * C;
-            ra.gate = v_.gate_L_ + (size_t) gi * MT * HV; ra.beta = v_.beta_L_ + (size_t) gi * MT * HV; ra.yq = v_.xq_;
-            ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
-            ra.gate_act = g.gdn_gate_silu ? GdnGate::Silu : GdnGate::Sigmoid;
-            ma.bo = v_.bo_;
-            ma.out = mid_chain_out_exact(ma.type_o, ma.wo, (int) ZV, (int) N);
-            ma.in_place = n == 1 && v_.gdn_in_place_;
-            ma.rec_flags = v_.mid_rec_flags_;
-            mid_ok = mid_chain_supported(ma);
-        }
-    }
-    if (!v_.batch_rec_ && n == 1 && !is_qsa_layer(g, l)) {   // the commit passes the layers the window wrote in place
-        std::vector<uint8_t>& ip = v_.in_place_[v_.ar_off_ ? 1 : 0];
-        const size_t gi = (size_t) gdn_idx[(size_t) l];
-        if (ip.size() <= gi) ip.resize(gi + 1, 0);
-        ip[gi] = mid_ok && ma.in_place ? 1 : 0;
-    }
     {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
         // tail's combine kernel (PDL2) or the tensor-core experts' last kernel (down, or the window's combine)
@@ -214,13 +169,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 comb_def = false;
             }
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
-            h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
+            h.next_early = (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
                            !is_qsa_layer(g, l) && dec_gdn_rec_supported((int) N) && n <= kVerifySegMaxT &&
                            dec_gdnf_mode() != 0);
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
             if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kVerifySegMaxT) {
                 const QsaState& st0 = ss.qsa_states[qsa_idx[(size_t) l]];
-                h.next_early = st0.kv_int8 && !st0.kv_rot && !st0.kv_hybrid && !st0.kv_q4 &&
+                h.next_early = ((st0.kv_int8 && !st0.kv_rot && !st0.kv_hybrid && !st0.kv_q4) ||
+                                (st0.kv_q4 && st0.kv_rot)) &&
                                qsa_dec_fused_supported(s) &&
                                v_.qs_[0] != nullptr;
             }
@@ -243,8 +199,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // trained on
     for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
         if (v_.df_layers_[k] + 1 == l)
-            cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
-                              (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
+            copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.mixed_, N, n, cs);
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;
@@ -255,29 +210,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         cudaStreamWaitEvent(cs, v_.lz_join_, 0);
         lz_open = false;
     }
-    if (mid_ok && (ple_open || lz_open)) {   // the mid chain needs every SM: no side branch may run beside it
-        err = "verify layer " + std::to_string(l) + ": the mid chain was recorded beside an open side branch";
-        return false;
-    }
-    if (mid_ok) {
-        // the first read's dependent: its first pair tiles are already issued by the time the read ends (PDL)
-        {
-            PdlScope ps(pdl, mid_ord == 0);
-            ma.ord = mid_ord++;
-            mid_chain(ma, cs);
-        }
-        // where the chain's output projection would not have dense_tc's bits, dense_tc after it (a plain launch:
-        // the chain needs every SM until it ends)
-        if (!ma.out) {
-            PdlScope po(false);
-            dense_proj(4, ma.type_o, ma.wo, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
-        }
-    }
     float* xm = v_.mixed_;
     try {
-        if (mid_ok) {
-            // the middle ran in the mid chain
-        } else if (!is_qsa_layer(g, l)) {
+        if (!is_qsa_layer(g, l)) {
             if (!gdn(l, v, read_q8, gs_split)) return false;
         } else {
             if (!qsa(l, v, read_q8)) return false;
@@ -290,21 +225,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         dec_moe_mix_combine(v_.dm_->m_w + 52, (uint32_t) (l - v_.lb_ + 1), v_.gs_m_part_, v_.bo_, n * (int) N, cs);
     else if (gs_ring)
         dec_moe_mix_wait(v_.dm_->m_w + 52, (uint32_t) (l - v_.lb_ + 1), cs);
-    if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
+    if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle, before layer 1's join
     stamp(l, 16);
     bool routed = false;   // the fused read ran the router too
-    // the side branches beside the main stream only on the cards the overlap was built for: the fused read runs one
-    // CTA per SM whose CTAs wait on each other's counts, so every CTA must be resident - on Ampere (sm_86, 28 SMs here)
-    // a concurrent kernel takes that room and the verify deadlocked (one card hung about every other run)
-    static const bool side_streams = [] {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return basalt::core::device_info(dev).cc_major >= 9;
-    }();
-    const bool sh_fork = side_streams && !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
+    const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
                          v_.ev_join_ != nullptr;
     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
     // the ring on its own stream, forked after the router, joined where the side branch is
@@ -314,7 +238,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     glue_on = false;
     if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_hc && hc_fused_q8_rows_ok() && n <= kVerifySegMaxT) {   // (the read's published counts are one tile's)
         const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
-        glue_on = v_.dm_->vram < 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
+        glue_on = v_.dm_->vram < 0 && v_.tile_type(l) == 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
         if (!glue_on && f.gu_act != basalt::kernels::cpu::kNativeActF32)   // float-row layers have no glue by design
             note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);
     }
@@ -362,11 +286,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         cudaStreamWaitEvent(sh_stream, v_.ev_fork_, 0);
         if (sh_read) cudaStreamWaitEvent(v_.sh_hi2_, v_.ev_fork_, 0);
     }
-    kernels::LaunchMarkScope lm_scope((int) l, n);   // J9-A: the mark namespace of the router + chain (no-op when off)
     // the window's rows routed in 2 launches (one router GEMV reading the weight once, one top-10) instead of 2
     // per token; every row's arithmetic is the single-token call's
     // the zero-doorbell graph's plan written by the router's own launch
-    if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + 15), cs);   // end of the HC read, start of the router
     const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
     // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
     // not where the shared expert's fused one-token kernel dots it
@@ -394,6 +316,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
                 pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.slot_off_d_; pa.blob = (long long) v_.hits_.blob;
                 pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
+                pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
                 native_router_plan(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, g.norm_topk, pa, cs);
             } else {
                 native_router_multi(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, cs, g.norm_topk);
@@ -430,6 +353,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         const int64_t r = l - v_.lb_;
         ra.ring_m = v_.dm_->m_ring + r; ra.x_m = v_.dm_->m_x + (size_t) r * v_.dm_->x_stride;
         ra.xq_m = v_.dm_->m_xq + (size_t) r * v_.dm_->xq_stride;
+        ra.xh = v_.dm_->ptile;
+        if (ra.xh) ra.xh_m = v_.dm_->m_xh + (size_t) r * v_.dm_->xh_stride;
         ra.host_seq_m = v_.m_seq_; ra.peer_seq_m = v_.dm_->m_w;
         ra.n_x = (int) v_.dm_->xp.size();
         for (int q = 0; q < ra.n_x; ++q) {
@@ -441,7 +366,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.ring = (uint32_t) (r + 1); ra.ctr = v_.dm_->ctr;
         ra.stats = v_.dm_->wstat;
         ra.peer_cap = 0;
-        ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
+        ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr || v_.dm_->trace != nullptr;
+        if (v_.dm_->stage_src != nullptr && (v_.batch_rec_ || v_.dm_->stage_decode)) {   // the layer's CPU misses split between the pool and the staged copy
+            ra.stage_src = v_.dm_->stage_src + l * g.n_expert;
+            ra.stage_k = v_.dm_->stage_k;
+            ra.stage_len = v_.dm_->stage_len + l * g.n_expert;
+        }
         PdlScope pr(false);   // after the router's kernel: a plain launch
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
             glue_ring = ra;
@@ -459,14 +389,23 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             }
             cudaEventRecord(v_.ev_ring_join_, v_.ring_hi_);
             ra.mode = 1;
+            if (v_.tile_type(l) != 0) ra.xq = nullptr;   // tile layers read mixed_ directly; skip unused q8_1 rows
         }
         if (!glue_on) dec_moe_route(ra, cs);
+        if (ra.stage_src != nullptr) {   // the staged share's copy, beside the ring and CUDA0's own experts
+            cudaEventRecord(v_.dm_->st_fork, cs);
+            cudaStreamWaitEvent(v_.dm_->st_s, v_.dm_->st_fork, 0);
+            PdlScope pst(false);
+            dec_moe_stage(ra, v_.staging_, v_.dm_->stage_stride,
+                          (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l), v_.dm_->stage_blocks, v_.dm_->st_s);
+            cudaEventRecord(v_.dm_->st_join, v_.dm_->st_s);
+        }
     } else if (route_planned) {
     } else if (v_.ar_on()) {
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
                       v_.hits_.cache_base, v_.slot_off_d_, (long long) v_.hits_.blob,
                       v_.plan_, (long long) v_.max_t_ * K, nullptr, 0, cs,
-                      v_.m_plan_err_);
+                      v_.m_plan_err_, v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr);
     } else {
         if (v_.device_plan_)   // every routed expert resident: this group's plan without the host
             resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -504,12 +443,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             err = std::string("verify shared expert: ") + e.what();
             return false;
         }
-        cudaEventRecord(v_.ev_join_, sh_stream);   // always: record_moe waits on it even without the fork
+        if (sh_fork) cudaEventRecord(v_.ev_join_, sh_stream);
         }
     }
     // dm: the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call and a tile layer's gate/up read
     // mixed_, which stays live until post
-    if (dm || v_.tile_layer(l)) {}
+    if (dm || v_.tile_type(l) != 0) {}
     else if (basalt::kernels::cpu::expert_layout().native)
         native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
     else

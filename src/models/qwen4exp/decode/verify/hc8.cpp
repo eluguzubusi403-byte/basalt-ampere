@@ -6,7 +6,6 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
@@ -20,8 +19,6 @@
 
 namespace basalt::core {
 using namespace verify_detail;
-
-bool hc8_table_has(const std::string& name, int rows, int cols) { return basalt::core::hc8_find(name, rows, cols) != nullptr; }
 
 const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows, int cols, LoadPlan& reads) {
     const Hc8Copy* c = hc8_find(name, rows, cols);
@@ -162,10 +159,6 @@ bool Verifier::prepare_hc8(const WeightTable& wt, const ModelGeometry& g, LoadPl
             err = "hc8: no 8-bit copy of " + t.name;
             return false;
         }
-    }
-    if (!basalt::kernels::hc8_gr_reserve((int) g.hc_lr, (int) g.hc)) {
-        err = "hc8: no room for the staged read's scratch";
-        return false;
     }
     basalt::log::info("basalt hc8", "8-bit hyper-connection copies, %.0f MiB of VRAM",
                  (double) basalt::kernels::hc8_bytes() / 1048576.0);

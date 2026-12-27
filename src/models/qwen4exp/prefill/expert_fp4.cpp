@@ -47,6 +47,10 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
                     return false;
                 }
                 b.blob[e - e0] = m.cache->device_slot(rs);
+                if (b.blob[e - e0] == nullptr) {
+                    err = "prefill: a resident expert's slot is past the expert cache's live end";
+                    return false;
+                }
                 ++owner.stats_.experts_resident;
             }
         }
@@ -73,10 +77,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
             cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
         }
         core::progress_beat();
-        if (fp4::fp16_backend_wanted(l))
-            fp4::run_batch_fp16(b, l, m.cs);
-        else
-            fp4::run_batch(b, m.cs);
+        fp4::run_batch(b, m.cs);
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
             cudaEventRecord(m.used[rel], m.cs);
@@ -105,10 +106,7 @@ void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     fg.h = m.H; fg.dm = m.Dm;
     fg.n_embd = (int) N; fg.ff = (int) FF;
     fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel;
-    if (fp4::fp16_backend_wanted(l))
-        fp4::run_fp16(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
-    else
-        fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
+    fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];
         cudaEventRecord(m.used[rel_slot], m.cs);

@@ -28,6 +28,10 @@
 #include <cstdint>
 #include <string>
 
+namespace basalt::core {
+class LoadPlan;
+}
+
 namespace basalt::kernels {
 
 // ---- geometry, every value confirmed against Flash-Next's artifact.  Another model's widths are its own: the table's row
@@ -123,6 +127,11 @@ void iq4nl_dequant_row(const uint8_t* row, float* out160, int hd = PLE_HEAD_DIM)
 /// in float; `bias160` is the row's head's 160 values (`per_layer_token_embd.head_bias`), or null for none.
 void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, float* out160, int hd = PLE_HEAD_DIM);
 
+/// One 320-byte BF16 row -> 160 floats.  bf16 is the top half of an f32, so widening is exact for every value,
+/// normal or not: no codebook, no scale, no rounding to get wrong.  Each pair of bytes is assembled little-endian
+/// rather than reinterpreted, so the host's own byte order does not enter it.
+void bf16_dequant_row(const uint8_t* row, float* out160);
+
 /// How the table's rows are read. `Direct` is the default: 4 KiB reads from the SSD (platform::DirectFile),
 /// so the table never occupies the process's memory. `Mmap` is the earlier memory-mapped path, kept as the
 /// A/B arm; it returns the same bytes.
@@ -136,10 +145,13 @@ struct PleIoOptions {
     PleIo mode = PleIo::Direct;
     uint32_t max_inflight = 256;     ///< outstanding SSD reads (decode needs 16; a prompt chunk saturates the SSD at 256)
     uint64_t cache_rows = 1u << 20;  ///< bounded row cache: 1,048,576 rows x 90 B ~ 95 MB; 0 disables
-    /// Mmap mode only (`--ple-io ram`): lock the whole mapped table in RAM at open, so no SSD read ever sits on
-    /// the prompt or token path. Needs RAM for the full table. Locked through the platform helper (`mlock` on
-    /// Linux, the working-set minimum plus `VirtualLock` on Windows); `locked()` reports the outcome.
+    /// Mmap mode only (`--ple-io ram`): the whole table in RAM, held in physical memory from the open on
+    /// (core::RamTable), so no SSD read ever sits on the prompt or token path. Needs RAM for the full table;
+    /// `locked()` reports whether it is held.
     bool lock = false;
+    /// With `lock`: the start's plan, whose one pass then reads the table's bytes as a part of its total (rows read
+    /// as zeros until it has run). None: open() reads them with a pass of its own.
+    core::LoadPlan* reads = nullptr;
     /// Direct mode: keep the SSD awake while rows are asked for - one page of the table
     /// after this long without a read (0 = off), until `keepalive_window_s` after the last request for rows
     /// (see PleReader::set_keepalive).
@@ -149,6 +161,14 @@ struct PleIoOptions {
     /// the artifact's.
     PleConsts consts = ple_artifact_consts();
 };
+
+#ifdef BASALT_PLE_CAPTURE_SEAM
+/// Test seam — set only by tests, never by the engine (off by default): a PLE gather helper sleeps this long
+/// after capturing a generation and before its first chunk claim, widening the window in which a capture can
+/// overlap the next gather.  0 disables it.  The declaration exists only when BASALT_PLE_CAPTURE_SEAM is
+/// defined: the gather-pool test compiles ngram.cpp with it, the shipping build without.
+void ple_gather_set_capture_delay_us(double us);
+#endif
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag the file reader and the I/O ring into every
 /// translation unit that wants the hash.
@@ -219,6 +239,8 @@ public:
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the whole table was locked (false: pages only pre-touched).
     bool locked() const;
+    /// True when the table is staged in an anonymous RAM region (`--ple-io ram`'s backing), locked or not.
+    bool ram_staged() const;
     uint64_t rows() const;
     /// Values per row (the table's ne0: n_embd / 16, 160 for Flash-Next); a gathered token is 16 rows of it.
     int head_dim() const;

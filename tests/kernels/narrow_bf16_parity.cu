@@ -2,7 +2,9 @@
 // against the f16 route the header takes before CUDA 13.2 and against the host's values: every pair of E4M3 bytes, and
 // every E2M1 byte at every UE4M3 scale byte in each byte of the word, bit for bit, NaNs included (their bits against the
 // other route; the host only says NaN).  Built with CUDA 13.2 or later this checks the direct instruction against the
-// fallback; built with 13.0 or 13.1 both sides are the fallback and the host values check it.  Exit 77 without a GPU.
+// fallback; built with 13.0 or 13.1 both sides are the fallback and the host values check it.  Below compute capability
+// 10.0 (the integer decoding) there is no f16 route on the device and the host values check it alone.  Exit 77 without
+// a GPU.
 #include "basalt/kernels/narrow_bf16.cuh"
 
 #include <cuda_fp8.h>
@@ -20,11 +22,20 @@ namespace {
 constexpr int kN = 1 << 16;
 
 // i: two E4M3 bytes
-__global__ void e4m3(unsigned* got, unsigned* alt, unsigned* bit) {
+__global__ void e4m3(unsigned* got, unsigned* alt) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     got[i] = bk::e4m3x2_bf16x2(i);
+#if BASALT_NARROW_SOFT
+    alt[i] = got[i];
+#else
     alt[i] = bk::e4m3x2_bf16x2_via_f16(i);
-    bit[i] = bk::e4m3x2_bf16x2_bits(i);
+#endif
+}
+
+// i: two E4M3 bytes as fp32 (the expert rows' decode)
+__global__ void e4m3_f32(float2* out) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    out[i] = bk::e4m3x2_float2(i);
 }
 
 // the word for i: byte k is the low byte of i plus 37 k, so every byte position sees all 256 values; the high byte of i
@@ -39,22 +50,20 @@ __global__ void e2m1(unsigned* got, unsigned* alt) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned s = i >> 8;
     const unsigned sc = bk::e4m3x2_bf16x2(s | (s << 8));
-    unsigned h[4], t[4];
+    unsigned h[4];
     bk::e2m1x8_bf16x2_scaled(e2m1_word(i), sc, h);
+#if BASALT_NARROW_SOFT
+    for (int k = 0; k < 4; ++k) got[4 * i + k] = alt[4 * i + k] = h[k];
+#else
+    unsigned t[4];
     bk::e2m1x8_bf16x2_via_f16(e2m1_word(i), t);
     for (int k = 0; k < 4; ++k) {
         unsigned d;
-        const unsigned scf = bk::e4m3x2_bf16x2_via_f16(s | (s << 8));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(t[k]), "r"(scf));
-#else
-        // no bf16x2 arithmetic below sm_90: the product through f32 (bf16 values are exact there)
-        const float2 x = bk::bf16x2_to_float2(t[k]), y = bk::bf16x2_to_float2(scf);
-        asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(x.y * y.y), "f"(x.x * y.x));
-#endif
+        asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(t[k]), "r"(bk::e4m3x2_bf16x2_via_f16(s | (s << 8))));
         got[4 * i + k] = h[k];
         alt[4 * i + k] = d;
     }
+#endif
 }
 
 float e4m3f(unsigned b) {
@@ -90,30 +99,41 @@ void check(const char* what, unsigned in, int half, unsigned got, unsigned alt, 
 int main() {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
-    unsigned *got, *alt, *bit;
+    unsigned *got, *alt;
     if (cudaMalloc(&got, 4 * kN * sizeof(unsigned)) != cudaSuccess ||
-        cudaMalloc(&alt, 4 * kN * sizeof(unsigned)) != cudaSuccess ||
-        cudaMalloc(&bit, 4 * kN * sizeof(unsigned)) != cudaSuccess)
+        cudaMalloc(&alt, 4 * kN * sizeof(unsigned)) != cudaSuccess)
         return 77;
-    std::vector<unsigned> g(4 * kN), a(4 * kN), bt(4 * kN);
+    std::vector<unsigned> g(4 * kN), a(4 * kN);
 
-    e4m3<<<kN / 256, 256>>>(got, alt, bit);
+    e4m3<<<kN / 256, 256>>>(got, alt);
     if (cudaMemcpy(g.data(), got, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess ||
-        cudaMemcpy(a.data(), alt, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess ||
-        cudaMemcpy(bt.data(), bit, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cudaMemcpy(a.data(), alt, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
         std::printf("FAIL: e4m3 kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
         return 1;
     }
     for (unsigned i = 0; i < kN; ++i)
         for (int half = 0; half < 2; ++half) check("e4m3x2", i, half, g[i], a[i], e4m3f(i >> (8 * half)));
-    int cc_major = 0, cc_minor = 0;
-    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
-    cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, 0);
-    if (cc_major * 10 + cc_minor < 89)   // where the bit route is selected: every pair against the current path
-        for (unsigned i = 0; i < kN; ++i)
-            if (bt[i] != g[i] && fails++ < 8)
-                std::printf("FAIL e4m3x2 bits input 0x%x: bits 0x%08x, current 0x%08x\n", i, bt[i], g[i]);
     std::printf("e4m3x2: NaN 0x7f -> 0x%04x, 0xff -> 0x%04x\n", g[0x7f] & 0xffffu, g[0xff] & 0xffffu);
+
+    {
+        float2* d = nullptr;
+        std::vector<float2> f(kN);
+        if (cudaMalloc(&d, kN * sizeof(float2)) != cudaSuccess) return 77;
+        e4m3_f32<<<kN / 256, 256>>>(d);
+        if (cudaMemcpy(f.data(), d, kN * sizeof(float2), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::printf("FAIL: e4m3_f32 kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
+            return 1;
+        }
+        cudaFree(d);
+        for (unsigned i = 0; i < kN; ++i)
+            for (int half = 0; half < 2; ++half) {
+                const unsigned b = (i >> (8 * half)) & 0xffu;
+                const float want = e4m3f(b), have = half ? f[i].y : f[i].x;
+                if ((b & 0x7fu) == 0x7fu) continue;   // NaN codes: none in a pack
+                if (std::memcmp(&want, &have, 4) && fails++ < 8)
+                    std::printf("FAIL e4m3x2_float2 input 0x%x half %d: %a, host %a\n", i, half, have, want);
+            }
+    }
 
     e2m1<<<kN / 256, 256>>>(got, alt);
     if (cudaMemcpy(g.data(), got, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess ||
@@ -129,8 +149,6 @@ int main() {
                 check("e2m1x8 scaled", i, half, g[4 * i + k], a[4 * i + k], e2m1f(w >> (8 * k + 4 * half)) * sc);
     }
 
-    std::printf("%s (%s): %d failures\n", fails ? "FAIL" : "OK",
-                BASALT_CVT_BF16X2_NARROW ? "the direct cvt against the f16 route" : "the f16 route on both sides",
-                fails);
+    std::printf("%s: %d failures\n", fails ? "FAIL" : "OK", fails);
     return fails ? 1 : 0;
 }

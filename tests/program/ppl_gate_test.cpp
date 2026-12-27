@@ -1,4 +1,5 @@
 // tests/program/ppl_gate_test.cpp - the quality gate over a small base file: its shape checks, and the row of a chunk it reads.
+// `ppl_gate_test qbench` runs the same over a _qbench_ base (chunks of their own lengths and first scored positions).
 #include "basalt/platform/system.hpp"
 #include "basalt/program/ppl_gate.hpp"
 
@@ -18,6 +19,8 @@ static int g_fail = 0;
 // Chunk 2 intentionally carries an out-of-range target token in its scored half to verify bounds validation.
 constexpr int kCtx = 8, kVocab = 7, kChunks = 3;
 constexpr int kRows = kCtx - 1 - kCtx / 2;
+// the _qbench_ chunks: token counts and first scored positions
+constexpr int kQTok[kChunks] = {6, 9, 7}, kQFirst[kChunks] = {2, 4, 3};
 
 static float base_lp(int chunk, int row, int i) {
     double sum = 0.0;
@@ -25,22 +28,30 @@ static float base_lp(int chunk, int row, int i) {
     return (float) (-0.5 * ((i + chunk + row) % kVocab) - std::log(sum));
 }
 
-static void write_base(const std::string& path) {
+static int n_tok(bool qb, int k) { return qb ? kQTok[k] : kCtx; }
+static int first_of(bool qb, int k) { return qb ? kQFirst[k] : kCtx / 2; }
+
+static void write_base(const std::string& path, bool qb) {
     std::ofstream f(path, std::ios::binary);
-    f.write("_logits_", 8);
+    f.write(qb ? "_qbench_" : "_logits_", 8);
     const uint32_t ctx = kCtx;
     const int32_t v = kVocab, c = kChunks;
-    f.write((const char*) &ctx, 4);
+    if (!qb) f.write((const char*) &ctx, 4);
     f.write((const char*) &v, 4);
     f.write((const char*) &c, 4);
+    if (qb)
+        for (int k = 0; k < kChunks; ++k) {
+            const uint32_t t[2] = {(uint32_t) kQTok[k], (uint32_t) kQFirst[k]};
+            f.write((const char*) t, 8);
+        }
     for (int k = 0; k < kChunks; ++k)
-        for (int i = 0; i < kCtx; ++i) {
-            const int32_t t = (k == 2 && i == kCtx - 1) ? kVocab : (k * 3 + i) % kVocab;
+        for (int i = 0; i < n_tok(qb, k); ++i) {
+            const int32_t t = (k == 2 && i == n_tok(qb, k) - 1) ? kVocab : (k * 3 + i) % kVocab;
             f.write((const char*) &t, 4);
         }
     const float scale = 0.001f, lo = -20.0f;
     for (int k = 0; k < kChunks; ++k)
-        for (int r = 0; r < kRows; ++r) {
+        for (int r = 0; r < n_tok(qb, k) - 1 - first_of(qb, k); ++r) {
             f.write((const char*) &scale, 4);
             f.write((const char*) &lo, 4);
             for (int i = 0; i < kVocab + 1; ++i) {
@@ -50,19 +61,19 @@ static void write_base(const std::string& path) {
         }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool qb = argc > 1 && std::string(argv[1]) == "qbench";
     const auto dir = std::filesystem::temp_directory_path() / ("basalt-ppl-gate-" + std::to_string((long long) basalt::platform::process_id()));
     std::filesystem::create_directories(dir);
     const std::string base = (dir / "base.kld").string(), out = (dir / "rows.tsv").string();
-    write_base(base);
+    write_base(base, qb);
     PplGate::configure(base, out);
     PplGate& g = PplGate::get();
     CHECK(g.available());
-    CHECK(g.first() == kCtx / 2);
-    CHECK(g.end() == kCtx - 1);
+    const int first = first_of(qb, 1), last = n_tok(qb, 1) - 1;
 
     std::vector<int64_t> prompt;
-    for (int i = 0; i <= kCtx / 2; ++i) prompt.push_back((3 + i) % kVocab);   // chunk 1's first half
+    for (int i = 0; i <= first; ++i) prompt.push_back((3 + i) % kVocab);   // chunk 1's tokens up to its first scored position
     std::string err;
     CHECK(!g.begin(1, prompt.data(), (int64_t) prompt.size(), kVocab + 1, err));          // another vocabulary
     CHECK(!g.begin(kChunks, prompt.data(), (int64_t) prompt.size(), kVocab, err));        // no such chunk
@@ -70,11 +81,13 @@ int main() {
     CHECK(!g.begin(0, prompt.data(), (int64_t) prompt.size(), kVocab, err));              // another chunk's tokens
     {
         std::vector<int64_t> bad_chunk_prompt;
-        for (int i = 0; i <= kCtx / 2; ++i) bad_chunk_prompt.push_back((6 + i) % kVocab);
+        for (int i = 0; i <= first_of(qb, 2); ++i) bad_chunk_prompt.push_back((6 + i) % kVocab);
         CHECK(!g.begin(2, bad_chunk_prompt.data(), (int64_t) bad_chunk_prompt.size(), kVocab, err));   // out-of-range target token
     }
     CHECK(g.begin(1, prompt.data(), (int64_t) prompt.size(), kVocab, err));
-    CHECK(g.token(kCtx - 1) == (3 + kCtx - 1) % kVocab);
+    CHECK(g.first() == first);
+    CHECK(g.end() == last);
+    CHECK(g.token(last) == (3 + last) % kVocab);
 
     // The base's own row scores nothing; the row before it, read in its place, scores more.
     std::vector<float> own(kVocab), other(kVocab);
@@ -103,7 +116,7 @@ int main() {
     CHECK(got.size() == 2);
     if (got.size() == 2) {
         CHECK(got[0][0] == "1");
-        CHECK(got[0][1] == std::to_string(kCtx / 2 + 2));
+        CHECK(got[0][1] == std::to_string(first + 2));
         CHECK(std::atof(got[0][4].c_str()) > 0.0);
         const double same = std::atof(got[0][5].c_str()), moved = std::atof(got[1][5].c_str());
         CHECK(std::fabs(same) < 2e-2);

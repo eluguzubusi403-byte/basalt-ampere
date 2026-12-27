@@ -48,12 +48,20 @@ class Arch:
         """A quantized tensor the engine reads from the source bytes as they are."""
         return self.form_of(name) is None
 
+    def dense_q8(self, name: str, type_name: str, ne0: int) -> bool:
+        """A float projection written to the `gguf` section as Q8_0 (the engine serves it only quantized); `ne0` is its row width."""
+        return False
+
     def split_source(self, model, kv: dict) -> None:
         """Rewrites the source model's tensor table before anything reads it (a weight a converter stored merged is two tensors
         of the pack)."""
 
     def mtp_layers(self, kv: dict) -> list[int]:
         """Layers of the source that are the drafter's: written to mtp/* sections instead of the main ones."""
+        return []
+
+    def dropped_layers(self, kv: dict) -> list[int]:
+        """Layers of the source left out of the pack."""
         return []
 
     def hf_meta(self, hf_dir) -> dict:
@@ -73,6 +81,9 @@ class Arch:
     def check(self, kv: dict, own: dict) -> None:
         """Raise ConvertError when the source does not fit this architecture."""
 
+    def check_tensors(self, tensors: dict) -> None:
+        """Raise ConvertError when any source tensor's type or layout does not fit this architecture."""
+
 
 REGISTRY: dict[str, Arch] = {}
 
@@ -84,5 +95,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen4exp, deepseek41, hy4flash, glm5next  # noqa: F401  (register themselves)
+    from . import qwen4exp, hy4flash, glm5next  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]

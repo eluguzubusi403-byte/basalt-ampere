@@ -14,7 +14,8 @@ class PeerExperts;
 struct ExpertDispatch {
     basalt::kernels::cpu::ExpertPool* pool = nullptr;
     ExpertSource* src = nullptr;
-    int64_t n_expert = basalt::kernels::cpu::NE;
+    int64_t n_expert = 0;
+    int64_t n_embd = 0;     ///< the activation width (the model's n_embd)
 
     /// Counters, for the driver to report rather than for control flow.
     int64_t layers = 0;
@@ -138,6 +139,8 @@ struct ExpertDispatch {
     /// after it is built on a hole - and resuming into a plausible-looking token is the exact outcome this
     /// whole mechanism exists to prevent.  `failed` is what the short-circuit reads.
     bool failed = false;
+    /// The windows carry a prompt's rows (read_windows), not a decode window's: the pool's tuning does not count them.
+    bool prompt = false;
     const char* fail = nullptr;
     int64_t fail_layer = -1;
     int64_t fail_expert = -1;

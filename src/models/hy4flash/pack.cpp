@@ -1,61 +1,14 @@
 // src/models/hy4flash/pack.cpp - reads the Hy4-flash pack's meta section.
 #include "models/hy4flash/pack.hpp"
 
+#include "basalt/model/pack_json.hpp"
+
 #include <cstdlib>
 #include <sstream>
 
 namespace basalt::models::hy4flash {
-namespace {
-
 using core::Json;
-
-double num_or(const Json* j, double d) { return j && j->is_number() ? j->num() : d; }
-
-std::vector<double> numbers(const Json* j) {
-    std::vector<double> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back(x.num());
-    return v;
-}
-
-std::vector<uint64_t> unsigneds(const Json* j) {
-    std::vector<uint64_t> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back(x.u64());
-    return v;
-}
-
-std::vector<bool> bools(const Json* j) {
-    std::vector<bool> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back(x.is_number() ? x.num() != 0 : x.b);
-    return v;
-}
-
-// The meta parser keeps only the head of long arrays; the Engram token map (one entry per vocabulary id) is read from
-// the raw text.
-bool read_int_array(const std::string& text, const char* key, std::vector<int32_t>& out) {
-    const std::string needle = std::string("\"") + key + "\"";
-    size_t p = text.find(needle);
-    if (p == std::string::npos) return false;
-    p = text.find('[', p);
-    if (p == std::string::npos) return false;
-    ++p;
-    out.clear();
-    const char* s = text.c_str();
-    while (p < text.size()) {
-        while (p < text.size() && (s[p] == ' ' || s[p] == ',' || s[p] == '\n')) ++p;
-        if (p >= text.size() || s[p] == ']') break;
-        char* end = nullptr;
-        const long long v = std::strtoll(s + p, &end, 10);
-        if (end == s + p) return false;
-        out.push_back((int32_t) v);
-        p = (size_t) (end - s);
-    }
-    return !out.empty();
-}
-
-}  // namespace
+using namespace basalt::model::pack_json;
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
@@ -211,11 +164,13 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         const Json* sj = ej->get("section");
         const core::ModelFile::Section* sec = p.file.find(sj && sj->is_string() ? sj->s : "engram");
         const Json *rj = ej->get("rows"), *rbj = ej->get("row_bytes"), *rvj = ej->get("row_values");
-        if (!sec || num_or(ej->get("type_id"), 0) != 43 || !rj || !rj->is_number() || rj->neg ||
+        const int type = (int) num_or(ej->get("type_id"), 0);
+        if (!sec || (type != 43 && type != 2) || !rj || !rj->is_number() || rj->neg ||
             !rbj || !rbj->is_number() || rbj->neg || !rvj || !rvj->is_number() || rvj->neg) {
-            err = path + ": meta.engram has no section, missing table geometry, or is not F8_E4M3 rows";
+            err = path + ": meta.engram has no section, missing table geometry, or is not F8_E4M3 or Q4_0 rows";
             return false;
         }
+        e.type = type;
         e.present = true;
         e.file_offset = sec->offset;
         e.rows = rj->u64();
@@ -230,7 +185,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         e.primes = unsigneds(ej->get("ple.head_vocab_sizes"));
         e.offsets = unsigneds(ej->get("ple.head_offsets"));
         const size_t ne = e.layers.size();
-        if (e.rows == 0 || rv == 0 || rv > (uint64_t) g.n_embd || rb != rv ||
+        const uint64_t want_row = e.type == 2 ? rv / 32 * 18 : rv;
+        if (e.rows == 0 || rv == 0 || rv > (uint64_t) g.n_embd || rb != want_row || (e.type == 2 && rv % 32) ||
             e.n_gram < 2 || e.n_gram > 3 || e.n_head <= 0 || e.n_head > g.n_embd ||
             (int64_t) e.n_cols() * e.row_values > g.n_embd ||
             e.mult.size() != ne * (size_t) e.n_gram ||
@@ -252,7 +208,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         std::vector<uint8_t> raw;
         if (!p.file.read("meta", raw, err)) return false;
-        if (!read_int_array(std::string(raw.begin(), raw.end()), "hy_v4_flash.engram.token_map", e.token_map) ||
+        if (!int_array(std::string(raw.begin(), raw.end()), "hy_v4_flash.engram.token_map", e.token_map) ||
             e.pad_token_id < 0 || (size_t) e.pad_token_id >= e.token_map.size()) {
             err = path + ": the Engram token map is missing";
             return false;

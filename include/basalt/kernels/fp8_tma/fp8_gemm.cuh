@@ -219,7 +219,7 @@ __device__ __forceinline__ void fp8_mma_tile_coordinates(std::int32_t linear, st
     }
 }
 
-template <class Schedule, bool Bits = false>
+template <class Schedule>
 __device__ __forceinline__ void fp8_mma_compute_stage(const std::uint8_t* activation_stage,
                                                       const std::uint8_t* weight_stage,
                                                       float (&accumulators)[Schedule::kMmaTokens][Schedule::kMmaRows][4],
@@ -264,7 +264,7 @@ __device__ __forceinline__ void fp8_mma_compute_stage(const std::uint8_t* activa
             for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
 #pragma unroll
                 for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                    mma_fp8_e4m3<Bits>(accumulators[mma_token][mma_row][0], accumulators[mma_token][mma_row][1],
+                    mma_fp8_e4m3(accumulators[mma_token][mma_row][0], accumulators[mma_token][mma_row][1],
                                  accumulators[mma_token][mma_row][2], accumulators[mma_token][mma_row][3],
                                  a_fragments[slot][mma_token][0], a_fragments[slot][mma_token][1],
                                  a_fragments[slot][mma_token][2], a_fragments[slot][mma_token][3],
@@ -282,7 +282,7 @@ __device__ __forceinline__ void fp8_mma_compute_stage(const std::uint8_t* activa
             for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
 #pragma unroll
                 for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                    mma_fp8_e4m3<Bits>(accumulators[mma_token][mma_row][0], accumulators[mma_token][mma_row][1],
+                    mma_fp8_e4m3(accumulators[mma_token][mma_row][0], accumulators[mma_token][mma_row][1],
                                  accumulators[mma_token][mma_row][2], accumulators[mma_token][mma_row][3],
                                  a_fragments[mma_token][0], a_fragments[mma_token][1], a_fragments[mma_token][2],
                                  a_fragments[mma_token][3], b_fragments[mma_row][0], b_fragments[mma_row][1]);
@@ -452,6 +452,9 @@ template <class Schedule, bool FullTokens, class Output, class Epilogue, bool Sp
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma_mma_kernel(
     const __grid_constant__ Fp8TmaDescriptors descriptors, Fp8A8Operands operands, Output output, Epilogue epilogue,
     RowPolicy row_policy, int token_offset, int count, Fp8TmaSplitKPlan plan, float* partials) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900  // TMA and the FP8 MMA are absent below sm_90
+    __trap();
+#else
     constexpr int BT = Schedule::kBlockTokens, BR = Schedule::kBlockRows;
     constexpr int BK = Schedule::kBlockK, S = Schedule::kStages;
     const int k = Schedule::kStaticK ? Schedule::kStaticK : operands.k;
@@ -550,6 +553,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     fp8_finish_mma_tile<Schedule, FullTokens>(output, epilogue, row_policy, fp8_tma_shared, accumulators,
                                               operands.x_scales, operands.scales, row_begin, token_begin, operands.rows,
                                               token_offset + count, warp, lane);
+
+#endif
 }
 
 template <class Schedule, class Output, class Epilogue, class RowPolicy>
@@ -642,6 +647,9 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
 template <class Schedule, bool FullTokens, class Epilogue, class Output, class RowPolicy>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_mma_kernel(
     Fp8A8Operands operands, Output output, Epilogue epilogue, RowPolicy row_policy, int token_offset, int count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900  // TMA and the FP8 MMA are absent below sm_90
+    __trap();
+#else
     constexpr bool PairRows = RowPolicy::kPaired;
     const auto* __restrict__ activation_codes = operands.x;
     const auto* __restrict__ activation_scales = operands.x_scales;
@@ -735,6 +743,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 
     fp8_finish_mma_tile<Schedule, FullTokens>(output, epilogue, row_policy, shared_raw, accumulators, activation_scales,
                                               weight_scales, row_begin, token_begin, operands.rows, tokens, warp, lane);
+
+#endif
 }
 
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>

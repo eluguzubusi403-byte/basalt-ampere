@@ -4,14 +4,15 @@
 // Every E4M3 and E2M1 value is exact in bf16.  `cvt.rn.bf16x2.e4m3x2` and `cvt.rn.bf16x2.e2m1x2` (one instruction
 // each) need PTX ISA 9.2, CUDA 13.2: the ptxas of CUDA 13.0 and 13.1 rejects them.  There the codes go to f16x2
 // (`cvt.rn.f16x2.*`, also exact) and each half widens through f32 to bf16, which gives the same bits, NaNs included.
-// tests/kernels/narrow_bf16_parity.cu compares the two ways on every input.
+// tests/kernels/narrow_bf16_parity.cu compares the two ways on every input. Below compute capability 10.0 (no narrow
+// cvt) the codes are decoded in integer arithmetic and mul.bf16x2 runs as fma.bf16x2 with a -0 addend: the same bits.
 #pragma once
 
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
-#define BASALT_CVT_BF16X2_NARROW 0   // the conversions are sm_89+ whatever the toolkit
-#elif defined(__CUDACC_VER_MAJOR__) && \
+#if defined(__CUDACC_VER_MAJOR__) && \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
 #define BASALT_CVT_BF16X2_NARROW 1
 #else
@@ -20,31 +21,46 @@
 
 namespace basalt::kernels {
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
-// an E4M3 byte as float: subnormal m * 2^-9, normal (1 + m/8) * 2^(e-7), NaN kept
-__device__ __forceinline__ float e4m3_byte_to_float(unsigned b) {
-    const int e = (int) ((b >> 3) & 15), m = (int) (b & 7);
-    float v = e == 0 ? (float) m * 1.953125e-03f : (1.0f + 0.125f * (float) m) * exp2f((float) (e - 7));
-    if (e == 15 && m == 7) v = __int_as_float(0x7fc00000);
-    return (b & 128) ? -v : v;
-}
-__device__ __forceinline__ float e2m1_nibble_to_float(unsigned n) {
-    const float mag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
-    return (n & 8) ? -mag[n & 7] : mag[n & 7];
-}
-// two floats as bf16x2 (the low half the second operand), round to nearest
-__device__ __forceinline__ unsigned bf16x2_of(float lo, float hi) {
-    unsigned h;
-    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(hi), "f"(lo));
-    return h;
-}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+#define BASALT_NARROW_SOFT 1
+#else
+#define BASALT_NARROW_SOFT 0
 #endif
 
-__device__ __forceinline__ float2 bf16x2_to_float2(unsigned h) {
-    float2 f;
-    f.x = __uint_as_float(h << 16);
-    f.y = __uint_as_float(h & 0xffff0000u);
-    return f;
+/// a * b per half, rounded once (exact for the products below)
+__device__ __forceinline__ unsigned bf16x2_mul_rn(unsigned a, unsigned b) {
+    unsigned d;
+#if BASALT_NARROW_SOFT
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(0x80008000u));
+#else
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+#endif
+    return d;
+}
+
+/// one E4M3 byte as bf16 bits (exact; NaN as the canonical bf16 NaN)
+__device__ __forceinline__ unsigned e4m3_bf16_soft(unsigned b) {
+    const unsigned s = (b & 0x80u) << 8, e = (b >> 3) & 15u, m = b & 7u;
+    if (e == 15u && m == 7u) return 0x7FFFu;
+    if (e) return s | ((e + 120u) << 7) | (m << 4);
+    return s | (__float_as_uint((float) m * 0x1p-9f) >> 16);
+}
+
+/// two E4M3 bytes (the low 16 bits of x, the low byte .x) as fp32, exact (no E4M3 cvt on this target):
+/// the code's bits as an f16 of 2^-8 times its value, widened and times 256, both exact (the NaN code 0x7F/0xFF reads
+/// as 480: weights and activations hold no NaN codes)
+__device__ __forceinline__ float2 e4m3x2_float2(unsigned x) {
+    const unsigned t = __byte_perm(x, 0u, 0x4140u);   // bytes [b0, 0, b1, 0]
+    const unsigned h = ((t & 0x007F007Fu) << 7) | ((t & 0x00800080u) << 8);
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+    return make_float2(f.x * 256.0f, f.y * 256.0f);
+}
+
+/// one E2M1 nibble as bf16 bits (exact): magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6
+__device__ __forceinline__ unsigned e2m1_bf16_soft(unsigned n) {
+    const unsigned m = n & 7u;
+    const unsigned mag = m < 2u ? m * (126u << 7) : ((126u + (m >> 1)) << 7) | ((m & 1u) << 6);
+    return ((n & 8u) << 12) | mag;
 }
 
 /// f16x2 as bf16x2, for values bf16 holds exactly (each half through f32)
@@ -65,25 +81,14 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
-    return bf16x2_of(e4m3_byte_to_float(x & 0xff), e4m3_byte_to_float((x >> 8) & 0xff));
-#else
     unsigned f;
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
     return f16x2_bf16x2(f);
-#endif
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const unsigned byte = (w >> (8 * i)) & 0xff;
-        h[i] = bf16x2_of(e2m1_nibble_to_float(byte & 15), e2m1_nibble_to_float((byte >> 4) & 15));
-    }
-#else
     unsigned f[4];
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -97,12 +102,13 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
         : "r"(w));
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
-#endif
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 (exact)
 __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
-#if BASALT_CVT_BF16X2_NARROW
+#if BASALT_NARROW_SOFT
+    return e4m3_bf16_soft(x & 0xFFu) | (e4m3_bf16_soft((x >> 8) & 0xFFu) << 16);
+#elif BASALT_CVT_BF16X2_NARROW
     unsigned h;
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(v));
@@ -112,47 +118,13 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
 #endif
 }
 
-/// the same two E4M3 bytes as bf16x2, by bit manipulation only (the exact value of e4m3_byte_to_float,
-/// then bf16x2_of: every E4M3 value is exact in bf16): normals rebias the exponent and shift the mantissa,
-/// subnormals normalize m * 2^-9, zero keeps its sign and the one NaN is canonical with its sign.
-__device__ __forceinline__ unsigned e4m3x2_bf16x2_bits(unsigned x) {
-    unsigned out = 0;
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        const unsigned b = (x >> (8 * half)) & 0xffu;
-        const unsigned s = (b & 0x80u) << 8;   // the sign at bit 15
-        const unsigned e = (b >> 3) & 0xfu, m = b & 0x7u;
-        unsigned v;
-        if (e == 0) {
-            if (m == 0) {
-                v = 0;                         // +-0: the sign is added below
-            } else {                           // subnormal m * 2^-9: normalize the three bits of m
-                const unsigned k = m >= 4 ? 2 : m >= 2 ? 1 : 0;
-                v = ((k + 118u) << 7) | ((m << (7 - k)) & 0x7fu);
-            }
-        } else if (e == 15 && m == 7) {
-            // the current path's cvt.rn.bf16x2.f32 canonicalizes to 0x7fff and drops the sign (measured, sm86)
-            out |= 0x7fffu << (16 * half);
-            continue;
-        } else {
-            v = ((e + 120u) << 7) | (m << 4);   // normal: bias 7 -> 127, three mantissa bits to seven
-        }
-        out |= (s | v) << (16 * half);
-    }
-    return out;
-}
-
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 times the bf16x2 scale sc (exact:
 /// a code times a UE4M3 scale has at most five significant bits)
 __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, unsigned (&h)[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-    unsigned t[4];
-    e2m1x8_bf16x2_via_f16(w, t);
+#if BASALT_NARROW_SOFT
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float2 a = bf16x2_to_float2(t[i]), b = bf16x2_to_float2(sc);
-        asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(h[i]) : "f"(a.y * b.y), "f"(a.x * b.x));
-    }
+    for (int i = 0; i < 4; ++i)
+        h[i] = bf16x2_mul_rn(e2m1_bf16_soft((w >> (8 * i)) & 15u) | (e2m1_bf16_soft((w >> (8 * i + 4)) & 15u) << 16), sc);
 #elif BASALT_CVT_BF16X2_NARROW
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"

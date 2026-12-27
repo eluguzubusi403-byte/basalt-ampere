@@ -1,7 +1,7 @@
 #pragma once
 // src/kernels/cuda/expert_tile.cuh - grouped expert products (NVFP4 / MXFP8 weights) on tensor cores, the weights as the
 // MMA's M side. Device code only: a model's translation unit instantiates the kernels with its own finish (see
-// down_kernel) and must target the a-variant of the architecture (the E2M1 codes convert with cvt.rn.f16x2.e2m1x2).
+// down_kernel). The E2M1 and E4M3 codes decode exactly in integer and half arithmetic.
 //
 // The tile design is adapted from ingine-batch's batch/moe.cu (Apache-2.0): few entries an expert, so a work item is ROWS
 // weight rows (warps of 16) x one tile of up to TT entries of one expert over the whole K; each weight is decoded once a
@@ -22,6 +22,7 @@
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "kernels/cuda/fp4_cvt.cuh"   // e2m1x8_f16x2 / e4m3x4_f16x2, shared with the v3 prompt attention
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -51,7 +52,7 @@ struct Cfg {
     static constexpr int W_SLOT = ROWS * WSZ, A_SLOT = TT * AST, SLOT = W_SLOT + A_SLOT;
     static constexpr int SMEM = NS * SLOT;
     static_assert(K % kChunk == 0 && ROWS % 16 == 0 && TT % 8 == 0 && W_SLOT % 16 == 0, "tile shape");
-    static_assert(SMEM <= 100 * 1024, "stages fit an SM's shared memory");
+    static_assert(SMEM <= 99 * 1024, "stages fit a block's shared memory");
 };
 
 // ---- device helpers -------------------------------------------------------------------------------------------------
@@ -87,27 +88,15 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// the four bytes of a word as four f16 pairs of E2M1 codes, exactly: byte j (first code in its low nibble) as d[j] (the
-// conversions read the bytes in place, no shifts)
-__device__ __forceinline__ void e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
-    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4;\n"
-        " cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(w));
-}
-// the two halves of a word as two f16 pairs of E4M3 codes, exactly (read in place)
-__device__ __forceinline__ void e4m3x4_f16x2(uint32_t w, uint32_t& lo, uint32_t& hi) {
-    asm("{ .reg .b16 h0, h1; mov.b32 {h0, h1}, %2; cvt.rn.f16x2.e4m3x2 %0, h0; cvt.rn.f16x2.e4m3x2 %1, h1; }"
-        : "=r"(lo), "=r"(hi) : "r"(w));
-}
+// e2m1x8_f16x2 and e4m3x4_f16x2 live in kernels/cuda/fp4_cvt.cuh (namespace basalt::kernels, visible from xt)
 // NVFP4's UE4M3 sub-block scale, whole, in both halves of an f16 pair (bit 7 ignored, 0x7F as 0): the value the other
 // NVFP4 kernels use (ggml halves it and doubles the codes)
 // Branch free: the byte converts in both halves, its magnitude kept (bit 7 is E4M3's sign), and 0x7F's NaN becomes 0 in
 // the max with 0 (max takes the other operand of a NaN).
 __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
-    uint32_t d;
-    asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
-        " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));
-    return d;
+    const uint32_t v = x & 0x7Fu;
+    const uint32_t h = v == 0x7Fu ? 0u : e4m3x2_f16x2(v) & 0xFFFFu;
+    return h | h << 16;
 }
 // MXFP8's UE8M0 block scale (0xFF as 0, 0 as 2^-127)
 __device__ __forceinline__ float ue8m0_f32(uint32_t u) {
@@ -322,20 +311,21 @@ __device__ __forceinline__ float chains(const float (&a)[4][4], int i) {
     return __fadd_rn(__fadd_rn(a[0][i], a[1][i]), __fadd_rn(a[2][i], a[3][i]));
 }
 
-/// Gate/up with the SwiGLU: work item blockIdx.x = tile * (2 n_ff / ROWS) + row block; writes h [entry][n_ff] in the
-/// down's activation layout (f16 for an NVFP4 down, bf16 for MXFP8). X: the rows of the entries' tokens [row][n_embd].
-template<int TY, int K, class C>
-__global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
-                                                           uint16_t* __restrict__ H) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    extern __shared__ __align__(128) uint8_t smem[];
+/// One work item of gate/up with the SwiGLU: tile `tile`, weight row block `rblk` (a grid of tiles x 2 n_ff / ROWS items,
+/// or a persistent grid's loop over them); writes h [entry][n_ff] in the down's activation layout (f16 for an NVFP4
+/// down, bf16 for MXFP8). X: the rows of the entries' tokens [row][n_embd]. `smem`: C::SMEM bytes. Every thread of the
+/// block calls it; PDL: the plan comes from a programmatic dependency. A caller that runs items in a loop puts a
+/// __syncthreads() between them.
+template<int TY, int K, class C, bool PDL>
+__device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLayout& L, const uint16_t* __restrict__ X,
+                                             uint16_t* __restrict__ H, uint8_t* smem, int tile, int rblk) {
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
     __shared__ const uint8_t* s_rowp[C::ROWS];
-    const int nblk = 2 * (int) L.n_ff / C::ROWS;
-    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    pdl_wait();   // the plan
-    pdl_launch_dependents();
+    if constexpr (PDL) {
+        pdl_wait();   // the plan
+        pdl_launch_dependents();
+    }
     if (threadIdx.x < 32) find_tile<C::TT>(P, tile, s_t);
     __syncthreads();
     const int gi = s_t[0];
@@ -376,6 +366,17 @@ __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertL
         case 3: if constexpr (C::TT >= 24) run(std::integral_constant<int, 3>{}); break;
         default: if constexpr (C::TT >= 32) run(std::integral_constant<int, 4>{}); break;
     }
+}
+
+/// Gate/up with the SwiGLU: work item blockIdx.x = tile * (2 n_ff / ROWS) + row block.
+template<int TY, int K, class C, bool PDL = true>
+__global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
+                                                           uint16_t* __restrict__ H) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(128) uint8_t smem[];
+    const int nblk = 2 * (int) L.n_ff / C::ROWS;
+    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
+    gate_up_item<TY, K, C, PDL>(P, L, X, H, smem, tile, rblk);
 #else
     (void) P; (void) L; (void) X; (void) H;
     __trap();
@@ -396,14 +397,14 @@ __device__ __forceinline__ void run_finishes(const F& f, const int* s_fin, int n
     for (int i = 0; i < nfin; ++i) f.finish(s_fin[i] >> 8, (s_fin[i] & 255) * kTicketCh, tid, nt);
 }
 
-/// Down: work item blockIdx.x = tile * (n_embd / ROWS) + row block writes rows dst[e] [n_embd] (fp32) of its entries;
-/// with `fin`, then counts them on its segments' tickets and runs the finishes it completes. A programmatic dependent of
-/// gate/up: the plan and the first weights before its wait.
-template<int TY, int K, class C, class F>
-__global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
-                                                        float* __restrict__ out, F f, bool fin) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    extern __shared__ __align__(128) uint8_t smem[];
+/// One work item of down: tile `tile`, output row block `rblk` (a grid of tiles x n_embd / ROWS items, or a persistent
+/// grid's loop over them) writes rows dst[e] [n_embd] (fp32) of its entries; with `fin`, then counts them on its
+/// segments' tickets and runs the finishes it completes. With PDL a programmatic dependent of gate/up: the plan and the
+/// first weights before its wait; without it the caller has waited for gate/up's h. Every thread of the block calls it;
+/// a caller that runs items in a loop puts a __syncthreads() between them.
+template<int TY, int K, class C, class F, bool PDL>
+__device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayout& L, const uint16_t* __restrict__ H,
+                                          float* __restrict__ out, const F& f, bool fin, uint8_t* smem, int tile, int rblk) {
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
     __shared__ const uint8_t* s_rowp[C::ROWS];
@@ -411,8 +412,6 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
     __shared__ int s_nfin;
     const int ncb = (int) L.n_embd / kTicketCh;
     const int tid = threadIdx.x;
-    const int nblk = (int) L.n_embd / C::ROWS;
-    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
     if (tid < 32) find_tile<C::TT>(P, tile, s_t);   // the plan came before gate/up
     __syncthreads();
     const int gi = s_t[0];
@@ -433,8 +432,10 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
             cp_async8(ws + r * C::WSZ + 8 * p, a8 + 8 * p, pol);
         }
     }
-    pdl_wait();   // gate/up's h
-    pdl_launch_dependents();
+    if constexpr (PDL) {
+        pdl_wait();   // gate/up's h
+        pdl_launch_dependents();
+    }
     const float sd = expert_scale<TY>(blob, L, 2);
     const int lane = tid & 31, w = tid >> 5, g = lane >> 2, c = lane & 3;
     const int ch = n0 + 16 * w + 2 * g;
@@ -490,6 +491,17 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
     __syncthreads();
     const int nf = s_nfin;
     if (nf) run_finishes(f, s_fin, nf, tid, C::NT);
+}
+
+/// Down: work item blockIdx.x = tile * (n_embd / ROWS) + row block.
+template<int TY, int K, class C, class F, bool PDL = true>
+__global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
+                                                        float* __restrict__ out, F f, bool fin) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(128) uint8_t smem[];
+    const int nblk = (int) L.n_embd / C::ROWS;
+    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
+    down_item<TY, K, C, F, PDL>(P, L, H, out, f, fin, smem, tile, rblk);
 #else
     (void) P; (void) L; (void) H; (void) out; (void) f; (void) fin;
     __trap();

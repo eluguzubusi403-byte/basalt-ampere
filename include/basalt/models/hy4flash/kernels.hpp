@@ -26,7 +26,7 @@ struct MlaArgs {
 };
 
 /// A product per head over Q8_0 rows, for n_tok tokens: y[t][h][r] = w[h * rows + r] . x[t][h] for h < heads, r < rows, over `k`
-/// values (the model's two: 512, v_b over the latent, and 192, k_b over the query's nope part); x of token t and head h starts
+/// values (512, v_b over the latent; 192, Hy4-flash's k_b over the query's nope part; 128, GigaChat4's); x of token t and head h starts
 /// at x + t * x_tok_stride + h * x_head_stride. `w` is the tensor's bytes (34 bytes per 32 values, rows of k / 32 blocks),
 /// 16-byte aligned.
 void q8_0_heads_gemv(const void* w, const float* x, int x_head_stride, int x_tok_stride, int heads, int rows, int k, int n_tok,
@@ -99,6 +99,14 @@ void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream);
 
 /// x[i] *= sigmoid(g[i]).
 void mul_sigmoid(const float* g, float* x, int n, void* stream);
+
+/// Fused x[r][c] * sigmoid(g[r][c]) quantized directly into prefill::q8's activation planes [rows][cols]
+/// (bitwise identical to mul_sigmoid followed by prefill::q8::quantize; cols a multiple of 64).
+void mul_sigmoid_q8_planes(const float* g, const float* x, int rows, int cols, void* act, void* stream);
+
+/// Fused silu(g[r][c]) * u[r][c] quantized directly into prefill::q8's activation planes [rows][cols]
+/// (bitwise identical to unscaled swiglu_scaled followed by prefill::q8::quantize; cols a multiple of 64).
+void swiglu_q8_planes(const float* g, const float* u, int rows, int cols, void* act, void* stream);
 
 // ---- the indexer of the sparse layers --------------------------------------------------------------------------------
 
@@ -193,6 +201,8 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
                           const ExpertTails* tails = nullptr);
 /// out[t][i] = sum_k w[t * K + k] * rows[map[t * K + k]][i] for k < K, in that order.
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tok, int K, int n, float* out, void* stream);
+/// out[t][i] = sum_k w[t * K + k] * rows[(t * K + k) * n + i] for k < K, fp16 rows to fp32 out.
+void weighted_sum_tokens_f16(const uint16_t* rows, const float* w, int n_tok, int K, int n, float* out, void* stream);
 
 // ---- hyper-connection streams -------------------------------------------------------------------------------------
 
@@ -206,11 +216,11 @@ struct EngramArgs {
     float eps = 1.1920929e-07f;   ///< of the gate's two norms (the stream and the key) and the value's: FP32's machine epsilon
 };
 
-/// Dequantizes packed F8_E4M3 Engram rows `raw` [n_tok][n_cols][W] on the device, applies per-(row, col) RMSNorm
-/// (eps = 1.1920929e-07f) and per-element scale `norm_w` [n_cols][W] and row validity mask `valid` [n_tok], writing
-/// fp32 `out` [n_tok][n_cols][W] bit-for-bit identically to the host loop.
-void engram_norm_e4m3(const uint8_t* raw, const float* norm_w, const float* valid, int n_tok, int n_cols, int W,
-                      float* out, void* stream);
+/// Decodes packed Engram rows `raw` [n_tok][n_cols] of `row_bytes` each (type 43 F8_E4M3, or 2 Q4_0) on the device, applies
+/// per-(row, col) RMSNorm (eps = 1.1920929e-07f), per-element scale `norm_w` [n_cols][W] and row validity mask `valid` [n_tok],
+/// writing fp32 `out` [n_tok][n_cols][W] bit-for-bit identically to the host loop.
+void engram_norm(const uint8_t* raw, int type, int row_bytes, const float* norm_w, const float* valid, int n_tok, int n_cols,
+                 int W, float* out, void* stream);
 
 /// The Engram step on the four streams x[t][4][n] of n_tok rows, in place. kv: the fused projection [t][5][n] (four keys, one value)
 /// before its bias kv_b [5][n]; gate_w and hc_scale [4][n]; pre_gamma [n]. valid[t]: 0 leaves row t as it is.

@@ -1,8 +1,12 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
+#include "basalt/kernels/fitq1_gpu.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/q80_screen.hpp"
+
+#include "basalt/ggml/ggml.h"
 
 namespace basalt::core {
 
@@ -13,7 +17,10 @@ namespace {
 // through its map instead of a copy; the leading rows of these three are screened through a 2-bit copy where its
 // kernels cover the head's width
 constexpr int kI8Head = -1;   // NativeHead::type() of an int8 head (head_i8)
-bool draft_ctx_rows(int head_type) { return head_type == 13 || head_type == GGML_Q8_0 || head_type == kI8Head; }
+bool draft_ctx_rows(int head_type) {
+    return head_type == 13 || head_type == GGML_Q8_0 || head_type == kI8Head ||
+           basalt::fitq1_tensor_type((uint32_t) head_type);
+}
 // (a Q8_0 head only at the width its 2-bit copy and its mapped-row kernels are built for, 2560; at others its rows are
 // copied, read back from the bit planes when the head is in them)
 bool q80_planed(int64_t n_in) { return n_in == 2560 && basalt::kernels::q80p_supported((int) n_in, 1); }
@@ -22,9 +29,52 @@ bool draft_rows_mapped(int head_type, int64_t n_in) {
 }
 // (the 2-bit copy only at the widths its kernels are built for; at others the subset's rows are scored as they are)
 bool draft_proxy(int head_type, int64_t n_in) {
-    return ((head_type == 13 || head_type == 14) && basalt::kernels::q5k_proxy_supported((int) n_in)) ||
-           (head_type == GGML_Q8_0 && q80_planed(n_in));
+    return (head_type == 13 || head_type == 14 || (head_type == GGML_Q8_0 && q80_planed(n_in))) &&
+           basalt::kernels::q5k_proxy_supported((int) n_in);
 }
+
+}  // namespace
+
+size_t q80_row_bytes(int64_t n_embd) { return (size_t) (n_embd / 32) * 34; }
+
+bool trellis_head_type(int type) {
+    return basalt::ms_tensor_type((uint32_t) type);
+}
+
+bool trellis_draft_rows(const NativeHead& head, int64_t n_embd, int64_t n_vocab, const std::vector<int32_t>& ids,
+                     uint8_t* dst) {
+    constexpr int64_t kSlice = 4096;   // head rows dequantized at a time
+    const size_t rb = q80_row_bytes(n_embd);
+    std::vector<std::pair<int32_t, int64_t>> want(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) want[i] = {ids[i], (int64_t) i};
+    std::sort(want.begin(), want.end());
+    uint16_t* dev = nullptr;
+    if (cudaMalloc((void**) &dev, (size_t) kSlice * (size_t) n_embd * 2) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    std::vector<uint16_t> half((size_t) kSlice * (size_t) n_embd);
+    std::vector<uint8_t> out(ids.size() * rb);
+    std::vector<float> row((size_t) n_embd);
+    const auto* q8 = ggml_get_type_traits((ggml_type) GGML_Q8_0);
+    size_t w = 0;
+    bool ok = true;
+    for (int64_t r0 = 0; r0 < n_vocab && w < want.size() && ok; r0 += kSlice) {
+        const int64_t rows = std::min(kSlice, n_vocab - r0);
+        if (want[w].first >= r0 + rows) continue;
+        basalt::kernels::ms_dequant_dense_f16(head.type(), head.weights(), n_embd, n_vocab, r0, rows, dev, nullptr);
+        ok = cudaMemcpy(half.data(), dev, (size_t) rows * (size_t) n_embd * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (; ok && w < want.size() && want[w].first < r0 + rows; ++w) {
+            const uint16_t* h = half.data() + (size_t) (want[w].first - r0) * (size_t) n_embd;
+            for (int64_t i = 0; i < n_embd; ++i) row[(size_t) i] = ggml_fp16_to_fp32(h[i]);
+            q8->from_float_ref(row.data(), out.data() + (size_t) want[w].second * rb, n_embd);
+        }
+    }
+    cudaFree(dev);
+    return ok && cudaMemcpy(dst, out.data(), out.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+namespace {
 }  // namespace
 
 int MtpDrafter::q4_mode() const {
@@ -35,34 +85,31 @@ int MtpDrafter::q4_mode() const {
 // a Q8_0 row's Q4_0 copy: 18 of every 34 bytes
 static uint64_t q4_row_bytes(int64_t n_in) { return (uint64_t) (n_in / 32) * 18; }
 
-uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab) const {
-    uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
-    const bool q4 = head_type == GGML_Q8_0 && q4_mode() > 0;
-    if (q4 && q4_mode() == 2) return q4_ ? bytes : bytes + (uint64_t) n_vocab * q4_row_bytes(g_->n_embd);
-    if (q4 && q4_mode() == 3 && basalt::kernels::q80_screen_supported((int) g_->n_embd))
-        return screen_ ? bytes : bytes + basalt::kernels::q80_screen_bytes((int) g_->n_embd, n_vocab) +
-                                     basalt::kernels::q80_screen_scratch_bytes(n_vocab);
-    if (dhead_ == nullptr && !rows_mapped_) {
-        if (!draft_vocab_.empty() && draft_vocab_.exists()) {
-            const long size = (long) draft_vocab_.size();
-            if (size >= 4 && size % 4 == 0) {
-                const uint64_t xr = (uint64_t) kDraftCtxRows;
-                // a Q6_K head reads the main head's rows; others copy them
-                if (!draft_rows_mapped(head_type, g_->n_embd)) bytes += (uint64_t) (size / 4 + xr) * head_row_bytes;
-                if (q4) bytes += (uint64_t) (size / 4 + xr) * q4_row_bytes(g_->n_embd);
-                bytes += (uint64_t) size + xr * 8;
-                std::vector<uint8_t> raw;   // the 2-bit copy of the leading rows (the base rows and the context rows)
-                if (read_file(draft_vocab_, raw) && raw.size() == (size_t) size) {
-                    const int32_t* ids = (const int32_t*) raw.data();
-                    int64_t n_base = size / 4;
-                    for (int64_t i = 1; i < size / 4; ++i)
-                        if (ids[i] < ids[i - 1]) { n_base = i; break; }
-                    if (draft_proxy(head_type, g_->n_embd))
-                        bytes += basalt::kernels::q5k_proxy_bytes(n_base + (int64_t) xr) +
-                                 basalt::kernels::q5k_proxy_scratch_bytes(n_base + (int64_t) xr);
-                }
-            }
-        }
+uint64_t MtpDrafter::bind_bytes(const MtpFiles& files, int64_t n_embd, int max_t, const NativeHead::Form& head, int64_t n_vocab) {
+    const int head_type = head.type;
+    uint64_t bytes = (uint64_t) max_t * (uint64_t) n_vocab * sizeof(float);   // the draft logits
+    const int q4_mode = (int) exp_flag("mtp_q4head", 0);
+    const bool q4 = head_type == GGML_Q8_0 && q4_mode > 0;
+    if (q4 && q4_mode == 2) return bytes + (uint64_t) n_vocab * q4_row_bytes(n_embd);
+    if (q4 && q4_mode == 3 && basalt::kernels::q80_screen_supported((int) n_embd))
+        return bytes + basalt::kernels::q80_screen_bytes((int) n_embd, n_vocab) + basalt::kernels::q80_screen_scratch_bytes(n_vocab);
+    const FileRange& dv = files.draft_vocab;
+    if (dv.empty() || !dv.exists()) return bytes;
+    const long size = (long) dv.size();
+    if (size < 4 || size % 4 != 0) return bytes;
+    if (trellis_head_type(head_type)) return bytes + (uint64_t) (size / 4) * q80_row_bytes(n_embd) + (uint64_t) size;   // the Q8_0 copy and the map
+    const uint64_t xr = (uint64_t) kDraftCtxRows;
+    // a Q6_K head reads the main head's rows; others copy them
+    if (!draft_rows_mapped(head_type, n_embd)) bytes += (uint64_t) (size / 4 + xr) * head.row_bytes();
+    if (q4) bytes += (uint64_t) (size / 4 + xr) * q4_row_bytes(n_embd);
+    bytes += (uint64_t) size + xr * 8;
+    std::vector<uint8_t> raw;   // the 2-bit copy of the leading rows (the base rows and the context rows)
+    if (draft_proxy(head_type, n_embd) && read_file(dv, raw) && raw.size() == (size_t) size) {
+        const int32_t* ids = (const int32_t*) raw.data();
+        int64_t n_base = size / 4;
+        for (int64_t i = 1; i < size / 4; ++i)
+            if (ids[i] < ids[i - 1]) { n_base = i; break; }
+        bytes += basalt::kernels::q5k_proxy_bytes(n_base + (int64_t) xr) + basalt::kernels::q5k_proxy_scratch_bytes(n_base + (int64_t) xr);
     }
     return bytes;
 }
@@ -144,8 +191,14 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         basalt::log::info("basalt mtp", "draft head: the whole vocabulary through its 2-bit screen (%.1f MiB)",
                           (double) sb / 1048576.0);
     }
+    // a list given on its own (--draft-vocab) is scored as given or refused
+    if (draft_vocab_.held && ((q4 && q4_mode() == 2) || screened)) {
+        err = "mtp: --draft-vocab: this draft head scores the whole vocabulary";
+        return false;
+    }
     // the draft head's token subset, when the model file carries one
     if (dhead_ == nullptr && !rows_mapped_ && !(q4 && q4_mode() == 2) && !screened) {
+        const bool trellis = trellis_head_type(head->type());
         std::vector<uint8_t> raw;
         if (read_file(draft_vocab_, raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
             const int64_t n_raw = (int64_t) (raw.size() / 4);
@@ -161,21 +214,30 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 if (ids[i] < ids[i - 1]) { n_base = i; break; }
             // context rows follow the base rows
             if (draft_ctx_rows(head->type()) && n_raw > 0) n_xcap_ = kDraftCtxRows;
+            // every scored row has its column in the logits, which hold n_vocab_ a token
+            if (n_raw + n_xcap_ > n_vocab_) {
+                err = "mtp: the draft vocabulary and its context rows are wider than the vocabulary";
+                return false;
+            }
             xbase_ = n_base;
             std::vector<int32_t> map((size_t) (n_raw + n_xcap_));
             std::copy(ids, ids + n_base, map.begin());
             std::fill(map.begin() + n_base, map.begin() + n_base + n_xcap_, -1);
             std::copy(ids + n_base, ids + n_raw, map.begin() + n_base + n_xcap_);
             n_dvocab_ = n_raw + n_xcap_;
-            const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
+            // a vocabulary row of the native head, or of a trellis head's Q8_0 copy
+            const int64_t row_bytes = trellis ? (int64_t) q80_row_bytes(g_->n_embd) : (int64_t) head->row_bytes();
             const bool mapped = draft_rows_mapped(head->type(), g_->n_embd);
+            const bool record = basalt::fitq1_tensor_type((uint32_t) head->type());   // the subset is a record of its own
+            const size_t copy_bytes = record ? basalt::kernels::fitq1_sub_bytes(head->weights(), n_dvocab_)
+                                             : (size_t) (n_dvocab_ * row_bytes);
             if (cudaMalloc((void**) &dvocab_, map.size() * 4) != cudaSuccess ||
-                (!mapped && cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * row_bytes)) != cudaSuccess) ||
+                (!mapped && cudaMalloc((void**) &dhead_, copy_bytes) != cudaSuccess) ||
                 (n_xcap_ > 0 && cudaMalloc((void**) &dxids_, (size_t) n_xcap_ * 4) != cudaSuccess)) {
                 err = "mtp: the draft head does not fit";
                 // the map, the copy unless mapped, the context rows' ids and the leading rows' 2-bit copy
                 uint64_t need = map.size() * 4 + (uint64_t) n_xcap_ * 4;
-                if (!mapped) need += (uint64_t) (n_dvocab_ * row_bytes);
+                if (!mapped) need += (uint64_t) copy_bytes;
                 if (draft_proxy(head->type(), g_->n_embd))
                     need += basalt::kernels::q5k_proxy_bytes(n_base + n_xcap_) +
                             basalt::kernels::q5k_proxy_scratch_bytes(n_base + n_xcap_);
@@ -193,14 +255,24 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 std::vector<int32_t> gmap = map;
                 for (int32_t& v : gmap) if (v < 0) v = ids[0];
                 basalt::core::device_copy(dvocab_, gmap.data(), gmap.size() * 4, cudaMemcpyHostToDevice);
+                if (trellis) {
+                    if (!trellis_draft_rows(*head, g_->n_embd, n_vocab_, gmap, dhead_)) {
+                        err = "mtp: the draft head's rows could not be built from the trellis head";
+                        return false;
+                    }
+                    dhead_type_ = GGML_Q8_0;
+                } else if (record) {
+                    basalt::kernels::fitq1_sub_build(head->weights(), dhead_, n_dvocab_);
+                    basalt::kernels::fitq1_sub_rows(head->weights(), dhead_, dvocab_, 0, n_dvocab_, nullptr);
+                } else
                 basalt::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_,
                                              nullptr);
                 if (head->planes()) basalt::kernels::q80p_unpack(dhead_, (int) g_->n_embd, n_dvocab_, nullptr);   // Q8_0 rows
                 cudaDeviceSynchronize();
                 basalt::core::device_copy(dvocab_, map.data(), map.size() * 4, cudaMemcpyHostToDevice);
-                vram_ += (uint64_t) (n_dvocab_ * row_bytes) + map.size() * 4 + (uint64_t) n_xcap_ * 4;
+                vram_ += (uint64_t) copy_bytes + map.size() * 4 + (uint64_t) n_xcap_ * 4;
                 basalt::log::info("basalt mtp", "draft head over %lld tokens (%.1f MiB)", (long long) n_dvocab_,
-                             (double) (n_dvocab_ * row_bytes) / 1048576.0);
+                             (double) copy_bytes / 1048576.0);
                 if (q4) {   // the subset's rows in Q4_0, scored in their place
                     const size_t nb = (size_t) n_dvocab_ * (size_t) (g_->n_embd / 32);
                     if (cudaMalloc((void**) &q4_, nb * 18) != cudaSuccess) {

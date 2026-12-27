@@ -1,4 +1,4 @@
-"""Flash-Next (and any architecture without its own entry)."""
+"""Flash-Next, Qwen4-35B-A3B (and any architecture without its own entry)."""
 from __future__ import annotations
 
 import dataclasses
@@ -32,6 +32,9 @@ FORM = {
     "ple_norm_query.weight": "F32", "ssm_a": "F32", "ssm_conv1d.weight": "F32", "ssm_dt.bias": "F32",
     "ssm_norm.weight": "F32",
 }
+# projections the verify windows read only quantized: a float source (Qwen4-35B-A3B's BF16) is written as Q8_0
+DENSE_Q8 = {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
+            "attn_output.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}
 # PLE key encodings the engine reads natively; other quantized keys need --compat-bf16
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
 
@@ -39,6 +42,8 @@ NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
 class Qwen4Exp(Arch):
     name = "qwen4exp"
     form_table = FORM
+    # the vision encoder reads the projector's matrices as BF16/F32, llama.cpp writes them as F16 (pack_vision)
+    vision_projector_types = True
     # the PLE table comes from the `gguf` section, never the dense pool
     not_in_dense = frozenset({"per_layer_token_embd.weight"})
     sampling_kv = {"general.sampling.temp": 1.0, "general.sampling.top_p": 0.95, "general.sampling.top_k": 20}
@@ -49,8 +54,7 @@ class Qwen4Exp(Arch):
     def split_source(self, model, kv):
         """llama.cpp's converter writes the matmuls that read one input as one weight [a | b] (rows of a, then rows of b) when the
         checkpoint is not pre-quantized: `attn_qkv_gate`, `ssm_beta_alpha`, `hc_attn_down_inject`, `hc_ffn_down_inject`. The pack
-        keeps them apart as Flash-Next's GGUFs did: each half is the rows of the merged tensor, a view of the same bytes.
-        A GGUF that carries the model's next-n (MTP) layers as its last blocks has them left out first (drop_nextn)."""
+        keeps them apart as Flash-Next's GGUFs did: each half is the rows of the merged tensor, a view of the same bytes."""
         kv = self.drop_nextn(model, kv)
         S = int(kv.get("qwen4exp.ssm.state_size", 0))
         k_heads, v_heads = int(kv.get("qwen4exp.ssm.group_count", 0)), int(kv.get("qwen4exp.ssm.time_step_rank", 0))
@@ -80,6 +84,14 @@ class Qwen4Exp(Arch):
         model.where.clear()
         model.where.update(where)
 
+    def dense_q8(self, name, type_name, ne0):
+        return ne0 % 32 == 0 and type_name in ("BF16", "F16", "F32") and re.sub(r"^blk\.\d+\.", "", name) in DENSE_Q8
+
+    def dropped_layers(self, kv):
+        # the GGUF's next-n block (Qwen4-35B-A3B) is not a main layer; convert.py makes it the drafter
+        n = int(kv.get("qwen4exp.block_count", 0))
+        return list(range(n - int(kv.get("qwen4exp.nextn_predict_layers", 0)), n))
+
     @staticmethod
     def drop_nextn(model, kv):
         """Some llama.cpp Qwen4 GGUFs (Unsloth's, bartowski's) store the next-n draft layer as the last `nextn_predict_layers`
@@ -89,15 +101,19 @@ class Qwen4Exp(Arch):
         nextn_predict_layers, the per-layer arrays one entry shorter); the drafter comes from --sections-from or there is none.
         Returns the metadata as the rest of the conversion reads it."""
         k, n = int(kv.get("qwen4exp.nextn_predict_layers", 0) or 0), int(kv.get("qwen4exp.block_count", 0) or 0)
+        from model_sections import ConvertError
+        markers = {int(m[1]) for name in model.where if (m := re.match(r"blk\.(\d+)\.nextn\.", name))}
+        for block in sorted(markers):
+            if not n - k <= block < n:
+                raise ConvertError(f"blk.{block} has next-n tensors outside the {k} declared draft blocks of {n}")
         if k <= 0:
             return kv
-        from model_sections import ConvertError
         if k >= n:
             raise ConvertError(f"qwen4exp.nextn_predict_layers {k} leaves no main layer of block_count {n}")
         drop = set(range(n - k, n))
         layer = lambda name: int(m.group(1)) if (m := re.match(r"blk\.(\d+)\.", name)) else None
         for L in sorted(drop):
-            if not any(name.startswith(f"blk.{L}.nextn.") for name in model.where):
+            if L not in markers:
                 raise ConvertError(f"blk.{L} is a next-n layer by qwen4exp.nextn_predict_layers but has no blk.{L}.nextn.* tensors")
         gone = [name for name in model.where if layer(name) in drop]
         for name in gone:
@@ -110,7 +126,9 @@ class Qwen4Exp(Arch):
                     continue
                 if key == "qwen4exp.block_count":
                     v = n - k
-                elif key.startswith("qwen4exp.") and isinstance(v, list) and len(v) == n:
+                # PLE arrays index heads, n-gram positions or selected layers, never the block table.
+                elif (key.startswith("qwen4exp.") and not key.startswith("qwen4exp.ple.")
+                      and isinstance(v, list) and len(v) == n):
                     v = v[:n - k]
                 out[key] = v
             return out
@@ -135,7 +153,11 @@ class Qwen4Exp(Arch):
         return lic
 
     def default_name(self, first_gguf, kv, sections_from=False):
-        tag = re.search(r"flash-next[-.](.+)$", gguf_stem(first_gguf), re.I)
+        stem = gguf_stem(first_gguf)
+        qwen4 = re.match(r"(qwen4-\d+b-a\d+b)[-.](.+)$", stem, re.I)
+        if qwen4:
+            return f"{qwen4.group(1)} {qwen4.group(2)}"
+        tag = re.search(r"flash-next[-.](.+)$", stem, re.I)
         # the quant comes from the file name; without a tag the name carries none rather than a guessed one
         return f"Qwen3.8-Flash-Next {tag.group(1)}" if tag else "Qwen3.8-Flash-Next"
 
