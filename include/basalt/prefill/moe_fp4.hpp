@@ -125,6 +125,12 @@ int run_length(const Group& g, int i0, int64_t row_cap);
 /// The whole group as runs of at most `row_cap` rows each (H holds a run's rows); returns the number of runs.
 int run_group(const Group& g, int64_t row_cap, void* stream);
 
+/// Ampere FP16 backend (experiment): true when BASALT_MOE_FP16_BACKEND=1 names this layer
+/// (BASALT_MOE_FP16_LAYER=n). SM86 only in practice; every other layer keeps the FP4 path.
+bool fp16_backend_wanted(int64_t layer);
+/// Runs the group's experts as dequantized FP16 products through cuBLAS (Backend A), in runs of `row_cap` rows.
+void run_fp16(const Group& g, int64_t row_cap, void* stream);
+
 /// Experts per host-sync-free flat NVFP4 batch (blob pointers travel in kernel params, 1 KB).
 constexpr int kMaxBatch = 128;
 
@@ -157,6 +163,11 @@ struct Batch {
 bool tma_fits(int n_embd, int ff);
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
 void run_batch(const Batch& b, void* stream);
+/// The fused batch path's FP16 variant (H BF16, absolute rows).
+void run_batch_fp16(const Batch& b, int64_t layer, void* stream);
+bool grouped_gemm_wanted(int64_t layer);
+int grouped_gemm_size();
+bool run_batch_fp16_grouped(const Batch& b, void* stream);
 
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void warm();

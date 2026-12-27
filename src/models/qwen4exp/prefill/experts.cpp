@@ -10,6 +10,14 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::execute() {
+    if (trace_moe_route()) {
+        const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
+        fprintf(stderr, "[FP4-ROUTE] layer=%d T=%lld mmq=%d fp4=%d fused=%d fp4_fused=%d stream_all=%d ppc=%d native=%d tail=%d gu=%d dt=%d up=%d branch=%s\n",
+                (int) l, (long long) m.T, (int) use_mmq, (int) fp4_l, (int) fused_l, (int) fp4_fused_l,
+                (int) stream_all, ppc != nullptr, (int) lay.native, (int) lay.fmt[(size_t) l].tail,
+                mmq_gt, mmq_dt, mmq_ut,
+                fused_l ? "fused" : (fp4_fused_l ? "fp4_fused" : "group"));
+    }
     if (fused_l) {
         if (!fused()) return false;
     } else if (fp4_fused_l) {

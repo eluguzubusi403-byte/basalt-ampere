@@ -33,6 +33,9 @@ struct Verifier::WindowRecorder {
     void stamp(int64_t l, int i) const {
         if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
     }
+    void f2(int64_t l, int slot, cudaStream_t q) const {
+        if (v_.f2_on_) kernels::gpu_stamp(v_.f2_, (int) (l * kF2Per + slot), q);
+    }
     bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
 
     Verifier& v_;

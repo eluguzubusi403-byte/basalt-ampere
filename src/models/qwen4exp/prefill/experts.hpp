@@ -17,9 +17,20 @@
 #include <vector>
 #include <string>
 #include <future>
+#include <cstdio>
+#include <cstdlib>
 
 namespace basalt::prefill {
 using namespace detail;
+
+// BASALT_TRACE_MOE_ROUTE=1: log which expert path each layer takes (no behavior change).
+inline bool trace_moe_route() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_TRACE_MOE_ROUTE");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
 
 struct Prefill::Run::Chunk::Experts {
     struct Group;

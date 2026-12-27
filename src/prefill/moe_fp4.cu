@@ -12,6 +12,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <cublas_v2.h>
+#include <vector>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -26,7 +28,7 @@ namespace {
 
 constexpr int kRowsPerBlock = 128;
 constexpr int kKTile = 128;                         // values per pipeline stage
-constexpr int kStages = 4;
+constexpr int kStages = 2;
 constexpr int kACodeBytes = kTileTokens * kKTile / 2;   // 4096
 constexpr int kAScaleBytes = kTileTokens * kKTile / 16; // 512
 constexpr int kAStage = kACodeBytes + kAScaleBytes;     // 4608
@@ -1841,7 +1843,12 @@ void run_batch(const Batch& b, void* stream) {
     const int64_t blocks = max_blocks(b.total_rows, b.n);
     const unsigned qblocks = (unsigned) std::min<int64_t>(1024, (b.total_rows + 7) / 8);
 
-    if (tma_fits(kN, kFF)) {
+    const bool fits_tma = tma_fits(kN, kFF);
+    if (const char* tr = std::getenv("BASALT_TRACE_MOE_ROUTE"); tr != nullptr && tr[0] == '1')
+        fprintf(stderr, "[FP4-BATCH] TMA=%d kN=%d kFF=%d experts=%d rows=%lld BASALT_MOE_TMA=%s\n",
+                (int) fits_tma, kN, kFF, b.n, (long long) b.total_rows,
+                std::getenv("BASALT_MOE_TMA") ? std::getenv("BASALT_MOE_TMA") : "-");
+    if (fits_tma) {
         tma::Args a{};
         for (int j = 0; j < b.n; ++j) a.blob[j] = b.blob[j];
         a.n = b.n; a.bounds = b.bounds; a.tile_off = b.tile_off; a.blk_off = b.blk_off; a.blk_gate = b.blk_gate; a.ids = b.ids;
@@ -1889,4 +1896,480 @@ void warm() {
     (void) cudaFuncGetAttributes(&a, rebase_kernel);
     (void) cudaGetLastError();
 }
+
+// ===================== Ampere FP16 backend (experiment) =====================
+// BASALT_MOE_FP16_BACKEND=1 BASALT_MOE_FP16_LAYER=n: layer n's NVFP4 experts run as
+// dequantized FP16 products through cuBLAS instead of the emulated FP4 MMA.
+// BASALT_MOE_FP16_VERIFY=1 also prints the H-rounding scale difference against quantize().
+namespace {
+
+__device__ __forceinline__ float e2m1_val(unsigned c) { return ((c & 8u) ? -1.0f : 1.0f) * e2m1_mag(c); }
+
+void ck_blas(cublasStatus_t st, const char* what) {
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        basalt::log::error("basalt", "prefill fp16: %s: cublas %d", what, (int) st);
+        std::exit(1);
+    }
+}
+
+// one expert's weight matrix [rows, cols] from the blob rows (36 B per 64 values: 4 E4M3 scales, 32 code bytes)
+// vectorized: 32-bit scale/code loads, half2 scaling, two 16-byte stores (the same rounding as before)
+__global__ void wdeq_kernel(const uint8_t* __restrict__ src, __half* __restrict__ dst, int rows, int cols) {
+    const int bpr = cols / 16;
+    const long b = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= (long) rows * bpr) return;
+    const int r = (int) (b / bpr), bb = (int) (b % bpr);
+    const uint8_t* grp = src + (size_t) r * ((size_t) (cols / 64) * 36) + (size_t) (bb / 4) * 36;
+    const uint32_t sbits = *(const uint32_t*) grp;   // 4 aligned E4M3 scale bytes
+    const __half2 sc2 = __half2half2(__float2half(__half2float(
+        __nv_cvt_fp8_to_halfraw((uint8_t) (sbits >> (8 * (bb % 4))), __NV_E4M3))));
+    const uint32_t* cw = (const uint32_t*) (grp + 4 + (size_t) (bb % 4) * 8);   // 8 code bytes, 4-aligned
+    const uint32_t w0 = cw[0], w1 = cw[1];
+    __half2 lo[4], hi[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint8_t b0 = (uint8_t) (j < 2 ? (w0 >> (16 * j)) : (w1 >> (16 * (j - 2))));
+        const uint8_t b1 = (uint8_t) (j < 2 ? (w0 >> (16 * j + 8)) : (w1 >> (16 * (j - 2) + 8)));
+        lo[j] = __hmul2(__halves2half2(__float2half(e2m1_val(b0 & 0xF)), __float2half(e2m1_val(b1 & 0xF))), sc2);
+        hi[j] = __hmul2(__halves2half2(__float2half(e2m1_val(b0 >> 4)), __float2half(e2m1_val(b1 >> 4))), sc2);
+    }
+    uint4* o = (uint4*) (dst + (size_t) r * cols + (size_t) bb * 16);
+    o[0] = *reinterpret_cast<uint4*>(lo);
+    o[1] = *reinterpret_cast<uint4*>(hi);
+}
+
+// rows of the token planes: output row i is token ids[r0 + i]
+__global__ void adeq_kernel(const uint8_t* __restrict__ a4, const uint8_t* __restrict__ a4s,
+                            const int32_t* __restrict__ ids, __half* __restrict__ dst,
+                            int r0, int rows, int cols) {
+    const int bpr = cols / 16;
+    const long b = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= (long) rows * bpr) return;
+    const int i = (int) (b / bpr), bb = (int) (b % bpr);
+    const int tok = ids[r0 + i];
+    const float sc = __half2float(__nv_cvt_fp8_to_halfraw(a4s[(size_t) tok * bpr + bb], __NV_E4M3));
+    const uint8_t* c = a4 + (size_t) tok * (cols / 2) + (size_t) bb * 8;
+    __half* o = dst + (size_t) i * cols + (size_t) bb * 16;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        o[k] = __float2half(e2m1_val(c[k] & 0xF) * sc);
+        o[k + 8] = __float2half(e2m1_val(c[k] >> 4) * sc);
+    }
+}
+
+// gate/up epilogue: H[row][c] = swiglu_tail(Cg g, Cu g, tail) for c in [0, ff)
+__global__ void gu_epi_kernel(const float* __restrict__ c, const float* __restrict__ gs,
+                             const int32_t* __restrict__ ids, const float4* __restrict__ tailp,
+                             float* __restrict__ h, int r0, int base, int rows, int ff) {
+    const int t = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= rows || col >= ff) return;
+    const float g = gs[ids[r0 + t]];
+    const float4 s = *tailp;
+    const float* row = c + (size_t) t * 2 * ff;
+    h[(size_t) (r0 + t - base) * ff + col] = swiglu_tail(__fmul_rn(row[col], g), __fmul_rn(row[ff + col], g), s);
+}
+
+// the FP4 rounding of H as quantize() does it, kept as fp16 (code x block scale) plus the token scale
+__global__ void h_round_kernel(const float* __restrict__ h, __half* __restrict__ a2,
+                               float* __restrict__ gsh, int r0, int rows, int ff) {
+    const int r = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (r >= rows || lane >= ff / 16) return;
+    const float* xr = h + (size_t) (r0 + r) * ff + lane * 16;
+    float xv[16], bm = 0, amax = 0;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) { xv[i] = xr[i]; bm = fmaxf(bm, fabsf(xv[i])); }
+    amax = bm;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float g = amax * (1.0f / (6.0f * 448.0f));
+    if (lane == 0) gsh[r0 + r] = g;
+    const float inv_g = amax > 0.0f ? 1.0f / g : 0.0f;
+    const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(bm * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+    const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+    const float inv = sd > 0.0f ? 1.0f / (sd * g) : 0.0f;
+    uint32_t w[2];
+    e2m1_block(xv, inv, w);
+    __half* o = a2 + (size_t) r * ff + lane * 16;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i] = __float2half(e2m1_val((w[i / 8] >> (4 * (i % 8))) & 0xF) * sd);
+}
+
+__global__ void cmp_max_kernel(const float* __restrict__ a, const float* __restrict__ b, int n, float* __restrict__ out) {
+    float m = 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        m = fmaxf(m, fabsf(a[i] - b[i]));
+    if (m > 0) atomicMax((int*) out, __float_as_int(m));
+}
+
+__global__ void dn_epi_kernel(const float* __restrict__ c, const float* __restrict__ gsh,
+                             float* __restrict__ dm, int r0, int g0, int rows, int cols, int64_t ld) {
+    const int t = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= rows || col >= cols) return;
+    dm[(size_t) (r0 + t) * ld + col] = c[(size_t) t * cols + col] * gsh[g0 + t];
+}
+
+}  // namespace
+
+bool fp16_backend_wanted(int64_t layer) {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_MOE_FP16_BACKEND");
+        return e != nullptr && e[0] == '1';
+    }();
+    static const int target = [] {
+        const char* e = std::getenv("BASALT_MOE_FP16_LAYER");
+        return e != nullptr ? atoi(e) : -1;
+    }();
+    return on && (target < 0 || (int64_t) target == layer);
+}
+
+void run_fp16(const Group& g, int64_t row_cap, void* stream) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int kN = g.n_embd, kFF = g.ff, n = g.n;
+    if (kN <= 0 || kFF <= 0 || n <= 0) return;
+    int64_t maxr = 0;
+    for (int j = 0; j < n; ++j) maxr = std::max<int64_t>(maxr, g.bounds_host[j + 1] - g.bounds_host[j]);
+    if (maxr <= 0) return;
+    static int cur_n = 0;
+    static int64_t cur_m = 0, cur_rows = 0;
+    static __half *dWgu = nullptr, *dWd = nullptr, *dA = nullptr, *dA2 = nullptr;
+    static float *dC = nullptr, *dD = nullptr, *dGs = nullptr;
+    if (cur_n != kN || cur_m < maxr || cur_rows < g.bounds_host[n]) {
+        if (dWgu != nullptr) {
+            cudaFree(dWgu); cudaFree(dWd); cudaFree(dA); cudaFree(dA2); cudaFree(dC); cudaFree(dD); cudaFree(dGs);
+        }
+        cur_n = kN; cur_m = maxr; cur_rows = g.bounds_host[n];
+        ck(cudaMalloc(&dWgu, (size_t) 2 * kFF * kN * 2), "fp16 wgu");
+        ck(cudaMalloc(&dWd, (size_t) kN * kFF * 2), "fp16 wd");
+        ck(cudaMalloc(&dA, (size_t) maxr * kN * 2), "fp16 a");
+        ck(cudaMalloc(&dA2, (size_t) maxr * kFF * 2), "fp16 a2");
+        ck(cudaMalloc(&dC, (size_t) maxr * 2 * kFF * 4), "fp16 c");
+        ck(cudaMalloc(&dD, (size_t) maxr * kN * 4), "fp16 d");
+        ck(cudaMalloc(&dGs, (size_t) cur_rows * 4), "fp16 gs");
+    }
+    static cublasHandle_t bh = nullptr;
+    if (bh == nullptr) {
+        cublasStatus_t st = cublasCreate(&bh);
+        if (st != CUBLAS_STATUS_SUCCESS) { basalt::log::error("basalt", "fp16 backend: cublasCreate %d", (int) st); std::exit(1); }
+        cublasSetMathMode(bh, CUBLAS_DEFAULT_MATH);
+    }
+    cublasSetStream(bh, s);
+    const float one = 1.f, zero = 0.f;
+    const bool verify = [] {
+        const char* e = std::getenv("BASALT_MOE_FP16_VERIFY");
+        return e != nullptr && e[0] == '1';
+    }();
+    for (int i0 = 0; i0 < n;) {
+        const int rn = run_length(g, i0, row_cap);
+        const int base = g.bounds_host[i0];
+        for (int j = i0; j < i0 + rn; ++j) {
+            const int32_t r0 = g.bounds_host[j], rows = g.bounds_host[j + 1] - r0;
+            if (rows <= 0) continue;
+            const uint8_t* blob = g.blob[j];
+            const long nbw = (long) 2 * kFF * kN / 16;
+            wdeq_kernel<<<(int) ((nbw + 255) / 256), 256, 0, s>>>(blob, dWgu, 2 * kFF, kN);
+            const long nba = (long) rows * (kN / 16);
+            adeq_kernel<<<(int) ((nba + 255) / 256), 256, 0, s>>>(
+                (const uint8_t*) g.a4x, (const uint8_t*) g.a4x + (size_t) g.tokens * (kN / 2),
+                g.ids, dA, r0, rows, kN);
+            ck_blas(cublasGemmEx(bh, CUBLAS_OP_T, CUBLAS_OP_N, 2 * kFF, rows, kN, &one,
+                                dWgu, CUDA_R_16F, kN, dA, CUDA_R_16F, kN, &zero,
+                                dC, CUDA_R_32F, 2 * kFF, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "fp16 gu");
+            gu_epi_kernel<<<dim3((kFF + 255) / 256, rows), 256, 0, s>>>(
+                dC, g.gsx, g.ids, (const float4*) (blob + g.tail_off), g.h, r0, base, rows, kFF);
+            h_round_kernel<<<(rows + 7) / 8, 256, 0, s>>>(g.h, dA2, dGs, r0 - base, rows, kFF);
+            const long nbd = (long) kN * kFF / 16;
+            wdeq_kernel<<<(int) ((nbd + 255) / 256), 256, 0, s>>>(blob + g.down_off, dWd, kN, kFF);
+            ck_blas(cublasGemmEx(bh, CUBLAS_OP_T, CUBLAS_OP_N, kN, rows, kFF, &one,
+                                dWd, CUDA_R_16F, kFF, dA2, CUDA_R_16F, kFF, &zero,
+                                dD, CUDA_R_32F, kN, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "fp16 dn");
+            dn_epi_kernel<<<dim3((kN + 255) / 256, rows), 256, 0, s>>>(
+                dD, dGs, g.dm, r0, r0 - base, rows, kN, kN);
+        }
+        if (verify) {
+            // the official quantize of the same H rows of this run, its gsh against ours
+            const int64_t rows_run = g.bounds_host[i0 + rn] - base;
+            static float* dGsh_ref = nullptr;
+            static void* dA4h_ref = nullptr;
+            static int32_t* dRel = nullptr;
+            static int32_t* dToh = nullptr;
+            static float* dMax = nullptr;
+            if (dGsh_ref == nullptr) {
+                const int64_t rows_total = g.bounds_host[n] - g.bounds_host[0];
+                const size_t a4h_bytes = (size_t) ((rows_total + 63) / 64 + n) * (size_t) (kFF / 128) * kAStage;
+                ck(cudaMalloc(&dGsh_ref, (size_t) (rows_total + 64 * (n + 1)) * 4), "verify gsh");
+                ck(cudaMalloc(&dA4h_ref, a4h_bytes), "verify a4h");
+                ck(cudaMalloc(&dRel, 1025 * 4), "verify rel");
+                ck(cudaMalloc(&dToh, 1025 * 4), "verify toh");
+                ck(cudaMalloc(&dMax, 4), "verify max");
+            }
+            rebase(g.bounds_dev + i0, rn, dRel, s);
+            plan(dRel, rn, dToh, s);
+            quantize(g.h, nullptr, dRel, dToh, rn, dA4h_ref, dGsh_ref, kFF, kFF, (int) rows_run, s);
+            ck(cudaStreamSynchronize(s), "verify sync");
+            ck(cudaMemsetAsync(dMax, 0, 4, s), "verify memset");
+            cmp_max_kernel<<<8, 256, 0, s>>>(dGsh_ref, dGs, (int) rows_run, dMax);
+            float md = 0;
+            ck(cudaMemcpyAsync(&md, dMax, 4, cudaMemcpyDeviceToHost, s), "verify read");
+            ck(cudaStreamSynchronize(s), "verify read sync");
+            fprintf(stderr, "[FP16-VERIFY] run %d experts %d rows %lld max |gsh - quantize.gsh| = %.3e\n",
+                    i0, rn, (long long) rows_run, md);
+        }
+        i0 += rn;
+    }
+}
+
+
+// The fused batch path's variant: H is BF16 and the rows are absolute (Batch's layout).
+namespace {
+
+__global__ void gu_epi_bf16_kernel(const float* __restrict__ c, const float* __restrict__ gs,
+                                  const int32_t* __restrict__ ids, const float4* __restrict__ tailp,
+                                  uint16_t* __restrict__ h, int r0, int rows, int ff) {
+    const int t = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= rows || col >= ff) return;
+    const float g = gs[ids[r0 + t]];
+    const float4 s = *tailp;
+    const float* row = c + (size_t) t * 2 * ff;
+    const float v = swiglu_tail(__fmul_rn(row[col], g), __fmul_rn(row[ff + col], g), s);
+    h[(size_t) (r0 + t) * ff + col] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+}
+
+__global__ void h_round_bf16_kernel(const uint16_t* __restrict__ h, __half* __restrict__ a2,
+                                    float* __restrict__ gsh, int r0, int rows, int ff) {
+    const int r = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (r >= rows || lane >= ff / 16) return;
+    const uint16_t* xr = h + (size_t) (r0 + r) * ff + lane * 16;
+    float xv[16], bm = 0, amax = 0;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) { xv[i] = __bfloat162float(__ushort_as_bfloat16(xr[i])); bm = fmaxf(bm, fabsf(xv[i])); }
+    amax = bm;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float g = amax * (1.0f / (6.0f * 448.0f));
+    if (lane == 0) gsh[r0 + r] = g;
+    const float inv_g = amax > 0.0f ? 1.0f / g : 0.0f;
+    const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(bm * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+    const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+    const float inv = sd > 0.0f ? 1.0f / (sd * g) : 0.0f;
+    uint32_t w[2];
+    e2m1_block(xv, inv, w);
+    __half* o = a2 + (size_t) r * ff + lane * 16;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i] = __float2half(e2m1_val((w[i / 8] >> (4 * (i % 8))) & 0xF) * sd);
+}
+
+}  // namespace
+
+void run_batch_fp16(const Batch& b, int64_t layer, void* stream) {
+    if (grouped_gemm_wanted(layer) && run_batch_fp16_grouped(b, stream)) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int kN = b.n_embd, kFF = b.ff, n = b.n;
+    if (kN <= 0 || kFF <= 0 || n <= 0) return;
+    static int32_t* bh = nullptr;
+    static int bh_cap = 0;
+    static cudaEvent_t ev_bounds = nullptr;
+    if (bh_cap < n + 1) {
+        if (bh != nullptr) cudaFreeHost(bh);
+        ck(cudaMallocHost(&bh, (size_t) (n + 1) * 4), "fp16b bounds");
+        bh_cap = n + 1;
+    }
+    if (ev_bounds == nullptr) ck(cudaEventCreateWithFlags(&ev_bounds, cudaEventDisableTiming), "fp16b event");
+    ck(cudaMemcpyAsync(bh, b.bounds, (size_t) (n + 1) * 4, cudaMemcpyDeviceToHost, s), "fp16b bounds copy");
+    ck(cudaEventRecord(ev_bounds, s), "fp16b bounds event");
+    ck(cudaEventSynchronize(ev_bounds), "fp16b bounds wait");
+    int64_t maxr = 0;
+    for (int j = 0; j < n; ++j) maxr = std::max<int64_t>(maxr, bh[j + 1] - bh[j]);
+    if (maxr <= 0) return;
+    static int cur_nb = 0;
+    static int64_t cur_mb = 0;
+    static __half *dWgu = nullptr, *dWd = nullptr, *dAb = nullptr, *dA2b = nullptr;
+    static float *dCb = nullptr, *dDb = nullptr, *dGsb = nullptr;
+    if (cur_nb != kN || cur_mb < maxr) {
+        if (dWgu != nullptr) {
+            cudaFree(dWgu); cudaFree(dWd); cudaFree(dAb); cudaFree(dA2b); cudaFree(dCb); cudaFree(dDb); cudaFree(dGsb);
+        }
+        cur_nb = kN; cur_mb = maxr;
+        ck(cudaMalloc(&dWgu, (size_t) 2 * kFF * kN * 2), "fp16b wgu");
+        ck(cudaMalloc(&dWd, (size_t) kN * kFF * 2), "fp16b wd");
+        ck(cudaMalloc(&dAb, (size_t) maxr * kN * 2), "fp16b a");
+        ck(cudaMalloc(&dA2b, (size_t) maxr * kFF * 2), "fp16b a2");
+        ck(cudaMalloc(&dCb, (size_t) maxr * 2 * kFF * 4), "fp16b c");
+        ck(cudaMalloc(&dDb, (size_t) maxr * kN * 4), "fp16b d");
+        ck(cudaMalloc(&dGsb, (size_t) b.total_rows * 4), "fp16b gs");
+    }
+    static cublasHandle_t bh2 = nullptr;
+    if (bh2 == nullptr) {
+        cublasStatus_t st = cublasCreate(&bh2);
+        if (st != CUBLAS_STATUS_SUCCESS) { basalt::log::error("basalt", "fp16 backend: cublasCreate %d", (int) st); std::exit(1); }
+        cublasSetMathMode(bh2, CUBLAS_DEFAULT_MATH);
+    }
+    cublasSetStream(bh2, s);
+    const float one = 1.f, zero = 0.f;
+    for (int j = 0; j < n; ++j) {
+        const int32_t r0 = bh[j], rows = bh[j + 1] - r0;
+        if (rows <= 0) continue;
+        const uint8_t* blob = b.blob[j];
+        const long nbw = (long) 2 * kFF * kN / 16;
+        wdeq_kernel<<<(int) ((nbw + 255) / 256), 256, 0, s>>>(blob, dWgu, 2 * kFF, kN);
+        const long nba = (long) rows * (kN / 16);
+        adeq_kernel<<<(int) ((nba + 255) / 256), 256, 0, s>>>(
+            (const uint8_t*) b.a4x, (const uint8_t*) b.a4x + (size_t) b.tokens * (kN / 2),
+            b.ids, dAb, r0, rows, kN);
+        ck_blas(cublasGemmEx(bh2, CUBLAS_OP_T, CUBLAS_OP_N, 2 * kFF, rows, kN, &one,
+                            dWgu, CUDA_R_16F, kN, dAb, CUDA_R_16F, kN, &zero,
+                            dCb, CUDA_R_32F, 2 * kFF, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "fp16b gu");
+        gu_epi_bf16_kernel<<<dim3((kFF + 255) / 256, rows), 256, 0, s>>>(
+            dCb, b.gsx, b.ids, (const float4*) (blob + b.tail_off), b.h_bf16, r0, rows, kFF);
+        h_round_bf16_kernel<<<(rows + 7) / 8, 256, 0, s>>>(b.h_bf16, dA2b, dGsb, r0, rows, kFF);
+        const long nbd = (long) kN * kFF / 16;
+        wdeq_kernel<<<(int) ((nbd + 255) / 256), 256, 0, s>>>(blob + b.down_off, dWd, kN, kFF);
+        ck_blas(cublasGemmEx(bh2, CUBLAS_OP_T, CUBLAS_OP_N, kN, rows, kFF, &one,
+                            dWd, CUDA_R_16F, kFF, dA2b, CUDA_R_16F, kFF, &zero,
+                            dDb, CUDA_R_32F, kN, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "fp16b dn");
+        dn_epi_kernel<<<dim3((kN + 255) / 256, rows), 256, 0, s>>>(
+            dDb, dGsb, b.dm, r0, r0, rows, kN, kN);
+    }
+}
+
+
+// ===================== grouped gate/up for the fused batch path (experiment) =====================
+// BASALT_MOE_GROUPED_GEMM=1 BASALT_MOE_GROUP_SIZE=G BASALT_MOE_GROUPED_LAYER=n: the gate/up GEMMs
+// of up to G experts go out as one cublasGemmGroupedBatchedEx call (singleton groups, no padding);
+// the down product stays per expert. Returns false (nothing computed) when its scratch does not fit.
+bool grouped_gemm_wanted(int64_t layer) {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_MOE_GROUPED_GEMM");
+        return e != nullptr && e[0] == '1';
+    }();
+    static const int target = [] {
+        const char* e = std::getenv("BASALT_MOE_GROUPED_LAYER");
+        return e != nullptr ? atoi(e) : -1;
+    }();
+    return on && (target < 0 || (int64_t) target == layer);
+}
+
+int grouped_gemm_size() {
+    static const int v = [] {
+        const char* e = std::getenv("BASALT_MOE_GROUP_SIZE");
+        const int n = e != nullptr ? atoi(e) : 16;
+        return n < 2 ? 16 : n;
+    }();
+    return v;
+}
+
+bool run_batch_fp16_grouped(const Batch& b, void* stream) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int kN = b.n_embd, kFF = b.ff, n = b.n;
+    const int G = grouped_gemm_size();
+    std::vector<int32_t> bh((size_t) n + 1);
+    if (cudaMemcpyAsync(bh.data(), b.bounds, (size_t) (n + 1) * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaStreamSynchronize(s) != cudaSuccess) {
+        basalt::log::error("basalt", "prefill fp16 grouped: reading the batch bounds failed");
+        std::exit(1);
+    }
+    int64_t maxr = 0;
+    for (int j = 0; j < n; ++j) maxr = std::max<int64_t>(maxr, bh[j + 1] - bh[j]);
+    if (maxr <= 0) return true;
+    static __half *gW = nullptr, *gWd = nullptr, *gA = nullptr, *gA2 = nullptr;
+    static float *gC = nullptr, *gD = nullptr, *gGs = nullptr;
+    static const void** dPa = nullptr;
+    static const void** dPb = nullptr;
+    static void** dPc = nullptr;
+    static int64_t cap_rows = 0;
+    static int cap_g = 0;
+    if (cap_g < G || cap_rows < (int64_t) G * maxr) {
+        if (gW != nullptr) {
+            cudaFree(gW); cudaFree(gWd); cudaFree(gA); cudaFree(gA2); cudaFree(gC); cudaFree(gD); cudaFree(gGs);
+            cudaFree((void*) dPa); cudaFree((void*) dPb); cudaFree(dPc);
+            gW = nullptr; dPa = nullptr;
+        }
+        cap_g = G; cap_rows = (int64_t) G * maxr;
+        if (cudaMalloc(&gW, (size_t) G * 2 * kFF * kN * 2) != cudaSuccess ||
+            cudaMalloc(&gWd, (size_t) kN * kFF * 2) != cudaSuccess ||
+            cudaMalloc(&gA, (size_t) cap_rows * kN * 2) != cudaSuccess ||
+            cudaMalloc(&gA2, (size_t) maxr * kFF * 2) != cudaSuccess ||
+            cudaMalloc(&gC, (size_t) cap_rows * 2 * kFF * 4) != cudaSuccess ||
+            cudaMalloc(&gD, (size_t) maxr * kN * 4) != cudaSuccess ||
+            cudaMalloc(&gGs, (size_t) b.total_rows * 4) != cudaSuccess ||
+            cudaMalloc((void**) &dPa, (size_t) cap_g * 8) != cudaSuccess ||
+            cudaMalloc((void**) &dPb, (size_t) cap_g * 8) != cudaSuccess ||
+            cudaMalloc((void**) &dPc, (size_t) cap_g * 8) != cudaSuccess) {
+            basalt::log::error("basalt", "prefill fp16 grouped: scratch does not fit, the plain loop runs");
+            cudaFree(gW); cudaFree(gWd); cudaFree(gA); cudaFree(gA2); cudaFree(gC); cudaFree(gD); cudaFree(gGs);
+            cudaFree((void*) dPa); cudaFree((void*) dPb); cudaFree(dPc);
+            gW = nullptr; dPa = nullptr;
+            cap_g = 0;
+            cap_rows = 0;
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    static cublasHandle_t gh = nullptr;
+    if (gh == nullptr) {
+        if (cublasCreate(&gh) != CUBLAS_STATUS_SUCCESS) { basalt::log::error("basalt", "fp16 grouped: cublasCreate"); std::exit(1); }
+        cublasSetMathMode(gh, CUBLAS_DEFAULT_MATH);
+    }
+    cublasSetStream(gh, s);
+    static std::vector<cublasOperation_t> ta, tb;
+    static std::vector<int> gm, gn, gk, lda, ldb, ldc, gsz;
+    static std::vector<float> alph, bet;
+    static std::vector<const void*> hA, hB;
+    static std::vector<void*> hC;
+    ta.assign((size_t) G, CUBLAS_OP_T); tb.assign((size_t) G, CUBLAS_OP_N);
+    gm.assign((size_t) G, 2 * kFF); gk.assign((size_t) G, kN);
+    lda.assign((size_t) G, kN); ldb.assign((size_t) G, kN); ldc.assign((size_t) G, 2 * kFF);
+    gsz.assign((size_t) G, 1); alph.assign((size_t) G, 1.f); bet.assign((size_t) G, 0.f);
+    gn.assign((size_t) G, 0); hA.assign((size_t) G, nullptr); hB.assign((size_t) G, nullptr); hC.assign((size_t) G, nullptr);
+
+    const float one = 1.f, zero = 0.f;
+    const long nbw = (long) 2 * kFF * kN / 16;
+    const long nbd = (long) kN * kFF / 16;
+    std::vector<int> mem;
+    for (int j = 0; j < n; ++j) {
+        if (bh[j + 1] - bh[j] <= 0) continue;
+        mem.push_back(j);
+        if ((int) mem.size() < G && j + 1 < n) continue;
+        const int live = (int) mem.size();
+        int64_t so = 0;
+        for (int i = 0; i < live; ++i) {
+            const int jj = mem[(size_t) i];
+            const int32_t r0 = bh[jj], rows = bh[jj + 1] - r0;
+            wdeq_kernel<<<(int) ((nbw + 255) / 256), 256, 0, s>>>(b.blob[jj], gW + (size_t) i * 2 * kFF * kN, 2 * kFF, kN);
+            const long nba = (long) rows * (kN / 16);
+            adeq_kernel<<<(int) ((nba + 255) / 256), 256, 0, s>>>(
+                (const uint8_t*) b.a4x, (const uint8_t*) b.a4x + (size_t) b.tokens * (kN / 2), b.ids, gA + so * kN, r0, rows, kN);
+            hA[(size_t) i] = gW + (size_t) i * 2 * kFF * kN;
+            hB[(size_t) i] = gA + so * kN;
+            hC[(size_t) i] = gC + so * 2 * kFF;
+            gn[(size_t) i] = rows;
+            so += rows;
+        }
+        ck(cudaMemcpyAsync((void*) dPa, hA.data(), (size_t) live * 8, cudaMemcpyHostToDevice, s), "grouped pa");
+        ck(cudaMemcpyAsync((void*) dPb, hB.data(), (size_t) live * 8, cudaMemcpyHostToDevice, s), "grouped pb");
+        ck(cudaMemcpyAsync((void*) dPc, hC.data(), (size_t) live * 8, cudaMemcpyHostToDevice, s), "grouped pc");
+        ck_blas(cublasGemmGroupedBatchedEx(gh, ta.data(), tb.data(), gm.data(), gn.data(), gk.data(), alph.data(),
+                                          dPa, CUDA_R_16F, lda.data(), dPb, CUDA_R_16F, ldb.data(), bet.data(),
+                                          dPc, CUDA_R_16F, ldc.data(), live, gsz.data(), CUBLAS_COMPUTE_32F),
+                "grouped gu");
+        int64_t so2 = 0;
+        for (int i = 0; i < live; ++i) {
+            const int jj = mem[(size_t) i];
+            const int32_t r0 = bh[jj], rows = bh[jj + 1] - r0;
+            gu_epi_bf16_kernel<<<dim3((kFF + 255) / 256, rows), 256, 0, s>>>(
+                gC + so2 * 2 * kFF, b.gsx, b.ids, (const float4*) (b.blob[jj] + b.tail_off), b.h_bf16, r0, rows, kFF);
+            h_round_bf16_kernel<<<(rows + 7) / 8, 256, 0, s>>>(b.h_bf16, gA2, gGs, r0, rows, kFF);
+            wdeq_kernel<<<(int) ((nbd + 255) / 256), 256, 0, s>>>(b.blob[jj] + b.down_off, gWd, kN, kFF);
+            ck_blas(cublasGemmEx(gh, CUBLAS_OP_T, CUBLAS_OP_N, kN, rows, kFF, &one,
+                                gWd, CUDA_R_16F, kFF, gA2, CUDA_R_16F, kFF, &zero,
+                                gD, CUDA_R_32F, kN, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "grouped dn");
+            dn_epi_kernel<<<dim3((kN + 255) / 256, rows), 256, 0, s>>>(gD, gGs, b.dm, r0, r0, rows, kN, kN);
+            so2 += rows;
+        }
+        mem.clear();
+    }
+    return true;
+}
+
 }  // namespace basalt::prefill::fp4

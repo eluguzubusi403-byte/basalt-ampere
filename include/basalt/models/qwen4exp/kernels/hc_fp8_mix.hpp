@@ -15,6 +15,11 @@ namespace basalt::kernels {
 
 /// The E4M3 copy of the BF16 matrix `w` (codes [rows][cols], BF16 row scales [rows]), on the current device.
 void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales);
+/// Whether the down weight cache is requested (BASALT_HC_WCACHE=1 uses it, BASALT_HC_WCACHE_PAD=1 builds it only).
+bool hc_fp8_mix_wcache_wanted();
+/// Build the decoded-weight cache of `codes` ([rows][cols], a down matrix) on the current device; call once the
+/// codes are loaded and before graph capture.
+void hc_fp8_mix_wcache_build(const void* codes, int rows, int cols);
 /// Whether `w` has a registered copy.
 bool hc_fp8_mix_has(const void* w);
 /// Enqueue the read (a.T up to 512, a.n_embd 2048) on `stream`; false when w_down or w_up has no copy.

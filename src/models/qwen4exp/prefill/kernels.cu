@@ -12,9 +12,18 @@
 #include <algorithm>
 
 #include <cfloat>
+#include <chrono>
+#include <cstdarg>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "basalt/core/diag.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 #include "basalt/kernels/gdn_prompt.hpp"
@@ -132,6 +141,13 @@ void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, c
 // the FP8 forms: the 2048-wide shape's (its packs' hc_fp8 section)
 void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
     prefill_a3b::gr_up_mix_f8(lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
+}
+bool gr_up_mix_split(int64_t layer, const float* lo, int8_t* lq, float* ls, const int8_t* wq, const void* ws, const uint16_t* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, bool f8) {
+    switch (shape_index()) {
+        case kMoeShape: return prefill_moe::gr_up_mix_split(layer, lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream, f8);
+        case kA3bShape: return prefill_a3b::gr_up_mix_split(layer, lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream, f8);
+        default: return prefill_flash::gr_up_mix_split(layer, lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream, f8);
+    }
 }
 void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs, uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
     prefill_a3b::hc_read_f8(R, bo, inj, w_norm, w_inj, eps, rs, xq, xs, T, stream, cb);

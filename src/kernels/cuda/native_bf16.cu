@@ -1,4 +1,5 @@
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/launch_marks.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -66,10 +67,19 @@ __device__ __forceinline__ float mmvf_warp_scatter(float (&a)[P]) {
     return a[0];
 }
 
-template <int BLOCK_SIZE>
+// J9-A: launch a kernel with the mark argument when marking, the unmarked instantiation otherwise
+template <class KF, class KT, class... A>
+void lm_launch(bool marked, KF kf, KT kt, dim3 grid, dim3 block, size_t sh, cudaStream_t s, const LaunchMarkArgs& mk, A&&... a) {
+    if (marked) launch_pdl(kt, grid, block, sh, s, a..., mk);
+    else launch_pdl(kf, grid, block, sh, s, a..., LaunchMarkArgs{});
+}
+
+template <int BLOCK_SIZE, bool Marked = false>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
-                                    float* __restrict__ y, int n_in) {
+                                    float* __restrict__ y, int n_in, [[maybe_unused]] LaunchMarkArgs mk = {}) {
+    [[maybe_unused]] unsigned long long mark_k = 0;
     pdl_wait();
+    if constexpr (Marked) lm_enter(mk, mark_k);
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
@@ -95,16 +105,20 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
         if (t < 32) acc = mmvf_warp_sum(partials[t]);
     }
     if (t == 0) y[blockIdx.x] = acc;
+    if constexpr (Marked) lm_exit(mk, mark_k);
 }
 
 // the same kernel for up to 8 activation rows a token tile (blockIdx.y: tile, tokens 8 y ..) and R weight rows a block
 // (blockIdx.x: rows R x ..): each weight row is read once per tile and each activation row once per block, and every
 // (row, token) keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same
 // warp and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
-template <int BLOCK_SIZE, int NT, int R>
+template <int BLOCK_SIZE, int NT, int R, bool Marked = false>
 __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
-                                          float* __restrict__ y, int64_t ldy, int n_in, int n_tok, int n_out) {
+                                          float* __restrict__ y, int64_t ldy, int n_in, int n_tok, int n_out,
+                                          [[maybe_unused]] LaunchMarkArgs mk = {}) {
+    [[maybe_unused]] unsigned long long mark_k = 0;
     pdl_wait();
+    if constexpr (Marked) lm_enter(mk, mark_k);
     const int t = threadIdx.x;
     const int r0 = blockIdx.x * R, k0 = blockIdx.y * NT;
     x += (size_t) k0 * ldx;
@@ -160,6 +174,7 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
         const int r = t / NT, k = t % NT;
         if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = sum;
     }
+    if constexpr (Marked) lm_exit(mk, mark_k);
 }
 
 // A warp's P values summed over its 32 lanes as a reduce-scatter: lane l ends with the total of value index (l >> (5 -
@@ -190,12 +205,15 @@ __device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
 // rows, not once for four), and a group's 32 (row, token) sums leave the warps as one reduce-scatter and a second-stage
 // tree over the eight warps' partials, the arithmetic of the two mmvf_warp_sums of the original (its zero lanes included).
 // x is the launch before's output: no __restrict__, so its loads stay below pdl_wait.
-template <int RB>
+template <int RB, bool Marked = false>
 __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_x2048_kernel(const float* x, int64_t ldx,
                                                                       const uint16_t* __restrict__ w, float* __restrict__ y,
-                                                                      int64_t ldy, int n_tok, int n_out) {
+                                                                      int64_t ldy, int n_tok, int n_out,
+                                                                      [[maybe_unused]] LaunchMarkArgs mk = {}) {
+    [[maybe_unused]] unsigned long long mark_k = 0;
     constexpr int NT = 8, PPT = 4, BS = 256, N_IN = 2048;
     pdl_wait();
+    if constexpr (Marked) lm_enter(mk, mark_k);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int k0 = blockIdx.y * NT;
     x += (size_t) k0 * ldx;
@@ -245,15 +263,18 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_x2048_kernel(const float
             if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = e;
         }
     }
+    if constexpr (Marked) lm_exit(mk, mark_k);
 }
 
 // bf16_f32_mmvf_multi_kernel over two matrices of the same input width as one: rows [0, n0) are w0's into y0, rows
 // [n0, n0 + n1) w1's into y1, R rows a block.  Each (row, token) keeps the single-row kernel's order exactly, so every
 // output is bit-identical to its own bf16_f32_mmvf_kernel launch.
-template <int BLOCK_SIZE, int NT, int R>
+template <int BLOCK_SIZE, int NT, int R, bool Marked = false>
 __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w0,
                                          float* __restrict__ y0, int64_t ldy0, int n0, const uint16_t* __restrict__ w1,
-                                         float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok) {
+                                         float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok,
+                                         [[maybe_unused]] LaunchMarkArgs mk = {}) {
+    [[maybe_unused]] unsigned long long mark_k = 0;
     const int t = threadIdx.x;
     const int r0 = blockIdx.x * R, k0 = blockIdx.y * NT;
     x += (size_t) k0 * ldx;
@@ -276,6 +297,7 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
             asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
     }
     pdl_wait();
+    if constexpr (Marked) lm_enter(mk, mark_k);
     __shared__ float partials[R][NT][32];
     if constexpr (BLOCK_SIZE > 32) {
         if (t < 32)
@@ -329,6 +351,7 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
             else y1[(size_t) (k0 + k) * ldy1 + (g - n0)] = sum;
         }
     }
+    if constexpr (Marked) lm_exit(mk, mark_k);
 }
 
 int sm_count() {
@@ -362,24 +385,22 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         const int64_t fill = 2 * (int64_t) sm_count();
         const int rb = ((n_out + 31) / 32) * tiles >= fill ? 32 : ((n_out + 15) / 16) * tiles >= fill ? 16 : 8;
         const dim3 g2((unsigned) ((n_out + rb - 1) / rb), tiles);
-        if (rb == 32) launch_pdl(bf16_f32_mmvf_x2048_kernel<32>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
-        else if (rb == 16) launch_pdl(bf16_f32_mmvf_x2048_kernel<16>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
-        else launch_pdl(bf16_f32_mmvf_x2048_kernel<8>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+        const LaunchMarkArgs mk2 = launch_mark_args(MarkKernel::bf16_gemv_multi, (int) (g2.x * g2.y));
+        if (rb == 32) lm_launch(mk2.rows != nullptr, bf16_f32_mmvf_x2048_kernel<32, false>, bf16_f32_mmvf_x2048_kernel<32, true>, g2, dim3(256), 0, st, mk2, x, ldx, w, y, ldy, n_tok, (int) n_out);
+        else if (rb == 16) lm_launch(mk2.rows != nullptr, bf16_f32_mmvf_x2048_kernel<16, false>, bf16_f32_mmvf_x2048_kernel<16, true>, g2, dim3(256), 0, st, mk2, x, ldx, w, y, ldy, n_tok, (int) n_out);
+        else lm_launch(mk2.rows != nullptr, bf16_f32_mmvf_x2048_kernel<8, false>, bf16_f32_mmvf_x2048_kernel<8, true>, g2, dim3(256), 0, st, mk2, x, ldx, w, y, ldy, n_tok, (int) n_out);
         const cudaError_t r2 = cudaGetLastError();
         if (r2 != cudaSuccess)
             throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(r2));
         return;
     }
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
+    const LaunchMarkArgs mkm = launch_mark_args(MarkKernel::bf16_gemv_multi, (int) (grid.x * grid.y));
 #define MMVF_M(N) case N: \
-    if (tiles >= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 4>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, \
-                               n_tok, (int) n_out); \
-    else if (tiles > 1) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 2>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, \
-                                   (int) n_in, n_tok, (int) n_out); \
-    else if (n_tok <= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, 1>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, \
-                                    (int) n_in, n_tok, (int) n_out); \
-    else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 1>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, \
-                    (int) n_out); \
+    if (tiles >= 4) lm_launch(mkm.rows != nullptr, bf16_f32_mmvf_multi_kernel<N, 8, 4, false>, bf16_f32_mmvf_multi_kernel<N, 8, 4, true>, grid, dim3(N), 0, st, mkm, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+    else if (tiles > 1) lm_launch(mkm.rows != nullptr, bf16_f32_mmvf_multi_kernel<N, 8, 2, false>, bf16_f32_mmvf_multi_kernel<N, 8, 2, true>, grid, dim3(N), 0, st, mkm, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+    else if (n_tok <= 4) lm_launch(mkm.rows != nullptr, bf16_f32_mmvf_multi_kernel<N, 4, 1, false>, bf16_f32_mmvf_multi_kernel<N, 4, 1, true>, grid, dim3(N), 0, st, mkm, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+    else lm_launch(mkm.rows != nullptr, bf16_f32_mmvf_multi_kernel<N, 8, 1, false>, bf16_f32_mmvf_multi_kernel<N, 8, 1, true>, grid, dim3(N), 0, st, mkm, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
     break
     switch (mmvf_block_size(n_in)) {
         MMVF_M(32); MMVF_M(64); MMVF_M(96); MMVF_M(128);
@@ -403,7 +424,10 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
 #define MMVF_CASE(N) case N: \
-    launch_pdl(bf16_f32_mmvf_kernel<N>, dim3((unsigned) n_out), dim3(N), 0, st, x, w, y, (int) n_in); break
+    lm_launch(mk.rows != nullptr, bf16_f32_mmvf_kernel<N, false>, bf16_f32_mmvf_kernel<N, true>, \
+              dim3((unsigned) n_out), dim3(N), 0, st, mk, x, w, y, (int) n_in); \
+    break
+    const LaunchMarkArgs mk = launch_mark_args(MarkKernel::bf16_gemv, (int) n_out);
     switch (mmvf_block_size(n_in)) {
         MMVF_CASE(32);
         MMVF_CASE(64);
@@ -449,8 +473,10 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
     const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : n_out <= sms ? 1 : n_out <= 2 * sms ? 2 : 4;
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
     const int ni = (int) n_in, n0i = (int) n0, n1i = (int) n1;
-#define MMVF_P(N, NT, R) launch_pdl(bf16_f32_mmvf_pair_kernel<N, NT, R>, grid, dim3(N), 0, st, x, ldx, w0, y0, ldy0, n0i, \
-                                    w1, y1, ldy1, n1i, ni, n_tok)
+    const LaunchMarkArgs mkp = launch_mark_args(MarkKernel::bf16_gemv_pair, (int) (grid.x * grid.y));
+#define MMVF_P(N, NT, R) lm_launch(mkp.rows != nullptr, bf16_f32_mmvf_pair_kernel<N, NT, R, false>, \
+                                   bf16_f32_mmvf_pair_kernel<N, NT, R, true>, grid, dim3(N), 0, st, mkp, x, ldx, w0, y0, ldy0, n0i, \
+                                   w1, y1, ldy1, n1i, ni, n_tok)
 #define MMVF_PR(N, NT) \
     if (rows == 4) MMVF_P(N, NT, 4); \
     else if (rows == 2) MMVF_P(N, NT, 2); \

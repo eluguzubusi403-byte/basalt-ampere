@@ -115,14 +115,21 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         if (bf)
             up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, (const uint16_t*) m.Rb, m.grs,
                    (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs);
-        else if (f8)
-            gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
-                         (const uint8_t*) wu->data, (const uint16_t*) wu->fp8_scales, m.Rb, m.grs, (const float*) wn->data,
-                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
-        else
-            gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
-                        (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
-                        mixed32, mixed_bf, m.mixed_h, T, m.cs);
+        else if (f8) {   // BASALT_GR_SPLIT: this layer's up-mix may run on both cards; false: the full path below
+            if (!gr_up_mix_split(l, m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
+                                 (const int8_t*) wu->data, (const void*) wu->fp8_scales, m.Rb, m.grs,
+                                 (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs, true))
+                gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
+                             (const uint8_t*) wu->data, (const uint16_t*) wu->fp8_scales, m.Rb, m.grs,
+                             (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs);
+        } else {
+            if (!gr_up_mix_split(l, m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
+                                 (const int8_t*) wu->i8, (const void*) wu->i8_scales, m.Rb, m.grs,
+                                 (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs, false))
+                gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
+                            (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
+                            mixed32, mixed_bf, m.mixed_h, T, m.cs);
+        }
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
             cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),

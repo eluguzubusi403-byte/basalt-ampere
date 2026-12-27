@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <set>
 #include <string>
 #include <utility>
@@ -19,11 +20,27 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+// --f2 timing: the tagged launches of the QSA prelude (the ids of F2Launch) and the stream each runs on:
+// 0 cs, 1 qs_[0], 2 qs_[1], 3 qs_[2] - the mapping of record_qsa.cpp.
+static const char* const kF2Names[kF2Count] = {
+    "q8_quant", "q_proj", "indexer_k_gemv", "q_post_part2", "indexer_q_gemv", "kv_post_idx_append",
+    "v_proj", "k_proj", "kv_post_k_append", "block_scores", "block_topk", "q_post_part1"};
+static const int kF2Stream[kF2Count] = {0, 0, 3, 2, 2, 3, 2, 1, 1, 3, 3, 0};
+static const char* const kF2StreamNames[4] = {"cs", "qs0", "qs1", "qs2"};
+
+bool f2_timing_requested() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_F2_TIMING");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return on;
+}
+
 std::string Verifier::profile_report() {
     if (!prof_on_ || prof_windows_ == 0) return std::string();
     static const char* names[kProfPer] = {"-", "hc-read0", "q8+qkv/q-idx gemv", "conv", "ab", "z", "rec", "q8+kv-idx",
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
-                                          "attention", "gate", "", "out-proj", "hc-read1+router", "shared+quant",
+                                          "attention", "gate", "hc-read1", "out-proj", "router", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
                                           "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "", "", ""};
     std::string out;
@@ -66,9 +83,68 @@ std::string Verifier::profile_report() {
     }
     dg.v2d = dg.d2v = dg.draft_gpu = 0;
     dg.n_v2d = dg.n_d2v = 0;
+    const char* csv = std::getenv("BASALT_PROF_CSV");
+    if (csv != nullptr && csv[0] != '\0') {   // per-stage median/p95/share, the stage line's detail
+        if (FILE* f = std::fopen(csv, "w")) {
+            std::fprintf(f, "kind,stage,name,n,median_ns,p95_ns,mean_ns,share\n");
+            for (int k = 0; k < 2; ++k) {
+                double tot = 0;
+                for (int i = 0; i < kProfPer; ++i) tot += prof_sum_[k][i];
+                for (int i = 0; i < kProfPer; ++i) {
+                    std::vector<int64_t>& v = prof_samp_[k][i];
+                    if (v.empty()) continue;
+                    std::sort(v.begin(), v.end());
+                    const int64_t p95 = v[(size_t) ((double) (v.size() - 1) * 0.95)];
+                    std::fprintf(f, "%s,%d,%s,%zu,%lld,%lld,%.0f,%.4f\n", k == 0 ? "GDN" : "QSA", i, names[i],
+                                 v.size(), (long long) v[v.size() / 2], (long long) p95,
+                                 prof_sum_[k][i] / (double) v.size(), tot > 0 ? prof_sum_[k][i] / tot : 0.0);
+                }
+            }
+            std::fclose(f);
+        }
+    }
     for (auto& r : prof_sum_) for (double& d : r) d = 0;
+    for (auto& r : prof_samp_) for (auto& v : r) v.clear();
     prof_windows_ = 0;
+    f2_dump();
     return out;
+}
+
+void Verifier::f2_dump() {
+    const char* base = std::getenv("BASALT_F2_CSV");
+    if (base == nullptr || base[0] == '\0' || f2_rep_.empty()) return;
+    const std::string pre(base);
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    if (FILE* f = std::fopen((pre + "_kernels.csv").c_str(), "w")) {
+        std::fprintf(f, "launch,name,stream,dev,T,n,median_ns,p95_ns,mean_ns,min_ns,max_ns\n");
+        for (int k = 0; k < kF2Count; ++k) {
+            for (int t = 0; t <= 8; ++t) {
+                std::vector<int64_t>& v = f2_dur_[k][t];
+                if (v.empty()) continue;
+                std::sort(v.begin(), v.end());
+                int64_t sum = 0;
+                for (int64_t d : v) sum += d;
+                const int64_t p95 = v[(size_t) ((double) (v.size() - 1) * 0.95)];
+                std::fprintf(f, "%d,%s,%s,%d,%d,%zu,%lld,%lld,%.0f,%lld,%lld\n", k, kF2Names[k],
+                             kF2StreamNames[kF2Stream[k]], dev, t == 0 ? -1 : t, v.size(),
+                             (long long) v[v.size() / 2], (long long) p95, (double) sum / (double) v.size(),
+                             (long long) v.front(), (long long) v.back());
+            }
+        }
+        std::fclose(f);
+    }
+    if (FILE* f = std::fopen((pre + "_replays.csv").c_str(), "w")) {
+        std::fprintf(f, "replay,layer,T,makespan_ns,crit_ns,busy_ns,union_ns,busy_cs_ns,busy_qs0_ns,busy_qs1_ns,busy_qs2_ns\n");
+        for (const F2Replay& r : f2_rep_)
+            std::fprintf(f, "%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld\n",
+                         (long long) r.replay, (long long) r.layer, (long long) r.T,
+                         (long long) r.makespan, (long long) r.crit, (long long) r.busy,
+                         (long long) r.union_busy, (long long) r.busy_stream[0],
+                         (long long) r.busy_stream[1], (long long) r.busy_stream[2],
+                         (long long) r.busy_stream[3]);
+        std::fclose(f);
+    }
 }
 
 DecodeGaps& decode_gaps() {
@@ -245,9 +321,48 @@ std::string DecodeEvents::report() {
     return out;
 }
 
-void Verifier::collect_profile() {
+void Verifier::collect_profile(int64_t T) {
     const ModelGeometry& g = *g_;
     basalt::core::device_copy(prof_h_.data(), prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost);
+    if (f2_on_ && f2_ != nullptr) {
+        basalt::core::device_copy(f2_h_.data(), f2_, f2_h_.size() * 8, cudaMemcpyDeviceToHost);
+        const int64_t replay = prof_windows_;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            struct Iv { int64_t s, e; int k; };
+            Iv iv[kF2Count];
+            int n = 0;
+            for (int k = 0; k < kF2Count; ++k) {
+                const int64_t a = (int64_t) f2_h_[(size_t) (l * kF2Per + 2 * k)];
+                const int64_t b = (int64_t) f2_h_[(size_t) (l * kF2Per + 2 * k + 1)];
+                if (a == 0 || b == 0 || b < a) continue;
+                f2_dur_[k][T >= 0 && T <= 8 ? (int) T : 0].push_back(b - a);
+                iv[n].s = a; iv[n].e = b; iv[n].k = k;
+                ++n;
+            }
+            if (n == 0) continue;
+            for (int i = 1; i < n; ++i)   // by start
+                for (int j = i; j > 0 && iv[j - 1].s > iv[j].s; --j) {
+                    const Iv t = iv[j]; iv[j] = iv[j - 1]; iv[j - 1] = t;
+                }
+            F2Replay r{};
+            r.replay = replay; r.layer = l; r.T = T;
+            r.makespan = iv[n - 1].e - iv[0].s;
+            int64_t u0 = iv[0].s, u1 = iv[0].e, last = -1;
+            for (int i = 0; i < n; ++i) {
+                r.busy += iv[i].e - iv[i].s;
+                r.busy_stream[kF2Stream[iv[i].k]] += iv[i].e - iv[i].s;
+                if (iv[i].s >= last) { r.crit += iv[i].e - iv[i].s; last = iv[i].e; }   // no overlap with the path
+                else if (iv[i].e > last) { r.crit += iv[i].e - last; last = iv[i].e; }  // partial extension
+                if (i > 0) {
+                    if (iv[i].s <= u1) { if (iv[i].e > u1) u1 = iv[i].e; }
+                    else { r.union_busy += u1 - u0; u0 = iv[i].s; u1 = iv[i].e; }
+                }
+            }
+            r.union_busy += u1 - u0;
+            f2_rep_.push_back(r);
+        }
+        cudaMemset(f2_, 0, f2_h_.size() * 8);   // a skipped launch must not keep the previous replay's stamp
+    }
     const int64_t L = g.n_layers;
     auto at = [&](int64_t l, int i) { return prof_h_[(size_t) (l * kProfPer + i)]; };
     // the derived columns read stamps the hc-read kernels write themselves or the next layer's first; a slot no kernel
@@ -258,11 +373,19 @@ void Verifier::collect_profile() {
     for (int64_t l = 0; l < L; ++l) {
         const int kind = is_qsa_layer(g, l) ? 1 : 0;
         unsigned long long prev = at(l, 0);
+        // the stamps in TIME order, not index order: a stage added between two numbered ones (the router after the
+        // hc read) keeps its own interval instead of swallowing the one whose index it shares a neighbourhood with
+        std::vector<std::pair<unsigned long long, int>> seq;
         for (int i = 1; i <= 24; ++i) {
             const unsigned long long x = at(l, i);
-            if (x == 0 || x < prev) continue;
-            prof_sum_[kind][i] += (double) (x - prev);
-            prev = x;
+            if (x != 0) seq.emplace_back(x, i);
+        }
+        std::sort(seq.begin(), seq.end());
+        for (const auto& p : seq) {
+            if (p.first < prev) continue;
+            prof_sum_[kind][p.second] += (double) (p.first - prev);
+            prof_samp_[kind][p.second].push_back((int64_t) (p.first - prev));
+            prev = p.first;
         }
         if (l + 1 < L) prof_sum_[kind][25] += gap(at(l + 1, 0), at(l, 24));
         const double dn = gap(at(l, 27), at(l, 0)), dd = gap(at(l, 28), at(l, 27)), du = gap(at(l, 1), at(l, 28));

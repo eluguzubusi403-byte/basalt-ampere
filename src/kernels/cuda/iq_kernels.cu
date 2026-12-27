@@ -5,6 +5,7 @@
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/launch_marks.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -2706,10 +2707,15 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restric
     if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
-__global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n) {
+template <bool Marked = false>
+__global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n,
+                                    [[maybe_unused]] LaunchMarkArgs mk = {}) {
+    [[maybe_unused]] unsigned long long mark_k = 0;
+    if constexpr (Marked) lm_enter(mk, mark_k);
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     q8_1_store(x[i], y, i);
+    if constexpr (Marked) lm_exit(mk, mark_k);
 }
 
 // quantize_q8_1_kernel whose blocks past `qblocks` copy `n_words` words from src to dst instead
@@ -3522,7 +3528,12 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
     const long long n = (long long) n_rows * n_cols;
     if (n <= 0) return;
-    quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
+    const unsigned blocks = (unsigned) ((n + 255) / 256);
+    const LaunchMarkArgs mk = launch_mark_args(MarkKernel::expert_rows, (int) blocks);
+    if (mk.rows != nullptr)
+        quantize_q8_1_kernel<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n, mk);
+    else
+        quantize_q8_1_kernel<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n, LaunchMarkArgs{});
     check("quantize_q8_1_rows");
 }
 

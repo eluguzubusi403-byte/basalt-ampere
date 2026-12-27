@@ -219,7 +219,7 @@ __device__ __forceinline__ void fp8_mma_tile_coordinates(std::int32_t linear, st
     }
 }
 
-template <class Schedule>
+template <class Schedule, bool Bits = false>
 __device__ __forceinline__ void fp8_mma_compute_stage(const std::uint8_t* activation_stage,
                                                       const std::uint8_t* weight_stage,
                                                       float (&accumulators)[Schedule::kMmaTokens][Schedule::kMmaRows][4],
@@ -264,7 +264,7 @@ __device__ __forceinline__ void fp8_mma_compute_stage(const std::uint8_t* activa
             for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
 #pragma unroll
                 for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                    mma_fp8_e4m3(accumulators[mma_token][mma_row][0], accumulators[mma_token][mma_row][1],
+                    mma_fp8_e4m3<Bits>(accumulators[mma_token][mma_row][0], accumulators[mma_token][mma_row][1],
                                  accumulators[mma_token][mma_row][2], accumulators[mma_token][mma_row][3],
                                  a_fragments[slot][mma_token][0], a_fragments[slot][mma_token][1],
                                  a_fragments[slot][mma_token][2], a_fragments[slot][mma_token][3],
@@ -282,7 +282,7 @@ __device__ __forceinline__ void fp8_mma_compute_stage(const std::uint8_t* activa
             for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
 #pragma unroll
                 for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                    mma_fp8_e4m3(accumulators[mma_token][mma_row][0], accumulators[mma_token][mma_row][1],
+                    mma_fp8_e4m3<Bits>(accumulators[mma_token][mma_row][0], accumulators[mma_token][mma_row][1],
                                  accumulators[mma_token][mma_row][2], accumulators[mma_token][mma_row][3],
                                  a_fragments[mma_token][0], a_fragments[mma_token][1], a_fragments[mma_token][2],
                                  a_fragments[mma_token][3], b_fragments[mma_row][0], b_fragments[mma_row][1]);

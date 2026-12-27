@@ -43,8 +43,16 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                               (double) (n1.hits - bt_ds.hits) / (w * L), (double) (n1.pcie - bt_ds.pcie) / (w * L), (double) (n1.peer - bt_ds.peer) / (w * L), link_gbps_);
             bt_ds = n1;
         }
-        const std::string pr = ver.profile_report();   // --profile: the window's GPU stages
-        if (!pr.empty()) basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
+        // --profile: the window's GPU stages, from the verifiers the windows actually ran on (the batch's ver_b
+        // chain, and the solo ver): each prints its own table, and an empty one prints nothing
+        for (basalt::core::Verifier* v = &ver; v != nullptr; v = v->next_stage()) {
+            const std::string pr = v->profile_report();
+            if (!pr.empty()) basalt::log::raw("basalt GPU stages (ms/window)%s:%s\n", " solo", pr.c_str());
+        }
+        for (basalt::core::Verifier* v = &ver_b; v != nullptr; v = v->next_stage()) {
+            const std::string pr = v->profile_report();
+            if (!pr.empty()) basalt::log::raw("basalt GPU stages (ms/window)%s:%s\n", " batch", pr.c_str());
+        }
         basalt::log::info("basalt batch", "per window: %.2f slots, %.2f tokens kept, %.2f drafts offered, %.2f accepted",
                           (double) bt_slotwin / w, (double) bt_tokens / w, (double) bt_dr_off / w, (double) bt_dr_acc / w);
         bt_slotwin = bt_tokens = bt_dr_off = bt_dr_acc = 0;

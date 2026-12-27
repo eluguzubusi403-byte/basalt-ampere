@@ -112,6 +112,36 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
 #endif
 }
 
+/// the same two E4M3 bytes as bf16x2, by bit manipulation only (the exact value of e4m3_byte_to_float,
+/// then bf16x2_of: every E4M3 value is exact in bf16): normals rebias the exponent and shift the mantissa,
+/// subnormals normalize m * 2^-9, zero keeps its sign and the one NaN is canonical with its sign.
+__device__ __forceinline__ unsigned e4m3x2_bf16x2_bits(unsigned x) {
+    unsigned out = 0;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const unsigned b = (x >> (8 * half)) & 0xffu;
+        const unsigned s = (b & 0x80u) << 8;   // the sign at bit 15
+        const unsigned e = (b >> 3) & 0xfu, m = b & 0x7u;
+        unsigned v;
+        if (e == 0) {
+            if (m == 0) {
+                v = 0;                         // +-0: the sign is added below
+            } else {                           // subnormal m * 2^-9: normalize the three bits of m
+                const unsigned k = m >= 4 ? 2 : m >= 2 ? 1 : 0;
+                v = ((k + 118u) << 7) | ((m << (7 - k)) & 0x7fu);
+            }
+        } else if (e == 15 && m == 7) {
+            // the current path's cvt.rn.bf16x2.f32 canonicalizes to 0x7fff and drops the sign (measured, sm86)
+            out |= 0x7fffu << (16 * half);
+            continue;
+        } else {
+            v = ((e + 120u) << 7) | (m << 4);   // normal: bias 7 -> 127, three mantissa bits to seven
+        }
+        out |= (s | v) << (16 * half);
+    }
+    return out;
+}
+
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 times the bf16x2 scale sc (exact:
 /// a code times a UE4M3 scale has at most five significant bits)
 __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, unsigned (&h)[4]) {

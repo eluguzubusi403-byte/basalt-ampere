@@ -122,7 +122,7 @@ __global__ void gr_mix_r_kernel(const RT* __restrict__ R, const float* __restric
 // The up product and gr_mix_r in one pass (gr_up_mix): a block takes UM_BM tokens and UM_BD columns d of all HC
 // streams (rows c * N + d of w_up), so the FP32 gate rows stay in registers.  Every gate value is one m16n8k16 chain
 // over k in order from zero, the chain cuBLAS runs for this product, and the mix is gr_mix_r_kernel's arithmetic.
-constexpr int UM_BM = 128, UM_BD = 32, UM_BN = HC * UM_BD, UM_BK = 32, UM_ST = 3, UM_KT = LR / UM_BK;
+constexpr int UM_BM = 128, UM_BD = 32, UM_BN = HC * UM_BD, UM_BK = 32, UM_ST = 2, UM_KT = LR / UM_BK;
 constexpr int UM_SMEM = UM_ST * (UM_BM + UM_BN) * UM_BK * 2;
 static_assert(LR % UM_BK == 0 && N % UM_BD == 0 && UM_KT >= UM_ST - 1, "gr_up_mix tiles");
 
@@ -306,18 +306,18 @@ __device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], ui
 }
 #endif
 // F8: E4M3 codes on both sides (gr_silu_q_kernel<true>'s rows, the pack's hc_fp8 rows with their BF16 row scales ws)
-template <bool F8>
-__global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __restrict__ lq, const float* __restrict__ ls,
+template <bool F8, bool ILP>
+__global__ void __launch_bounds__(256, 3) gr_up_mix_q_kernel(const int8_t* __restrict__ lq, const float* __restrict__ ls,
                                                             const int8_t* __restrict__ wq, const void* __restrict__ ws_,
                                                             const uint16_t* __restrict__ R, const float* __restrict__ rs,
                                                             const float* __restrict__ w, float* __restrict__ mixed,
                                                             uint16_t* __restrict__ mixed16,
-                                                            uint16_t* __restrict__ mixed_h, int64_t T) {
+                                                            uint16_t* __restrict__ mixed_h, int64_t T, int y_base = 0) {
     extern __shared__ __align__(16) uint16_t um_smem[];
     constexpr int RW = LR / 2;                        // a row in 16-bit units
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp & 3, wn = warp >> 2;          // a warp: 32 tokens x 16 columns d, all HC streams
-    const int64_t t0 = (int64_t) blockIdx.y * UM_BM;
+    const int64_t t0 = (int64_t) (y_base + blockIdx.y) * UM_BM;   // y_base: the split harness starts a grid partway
     const int d0 = (int) blockIdx.x * UM_BD;
     const uint16_t* a16 = reinterpret_cast<const uint16_t*>(lq);
     const uint16_t* w16 = reinterpret_cast<const uint16_t*>(wq);
@@ -381,44 +381,56 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
         }
     }
     const int g = lane >> 2, q = lane & 3;
+    // BASALT_HC_ILP_ORDER=1: the independent (mt, rh, db) chains run in db-major order (same math,
+    // same per-chain order, same stores). The default keeps the original mt, rh, db order.
+    constexpr bool hc_ilp_order = ILP;
+    auto epi = [&](int mt, int rh, int db) {
+        const int64_t t = t0 + wm * 32 + mt * 16 + rh * 8 + g;
+        if (t >= T) return;
+        const float sa = ls[t];
+        const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
+        const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
+        const int d = d0 + wn * 16 + db * 8 + 2 * q;
+        float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt)
-#pragma unroll
-        for (int rh = 0; rh < 2; ++rh) {
-            const int64_t t = t0 + wm * 32 + mt * 16 + rh * 8 + g;
-            if (t >= T) continue;
-            const float sa = ls[t];
-            const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
-            const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
-#pragma unroll
-            for (int db = 0; db < 2; ++db) {
-                const int d = d0 + wn * 16 + db * 8 + 2 * q;
-                float s0 = 0.0f, s1 = 0.0f;
-#pragma unroll
-                for (int c = 0; c < HC; ++c) {
-                    const float2 r = rv2(R + t * D + c * N + d);
-                    const float2 wv = *reinterpret_cast<const float2*>(w + c * N + d);
-                    float2 sw;
-                    if constexpr (F8) {
-                        const uint32_t b2 = *reinterpret_cast<const uint32_t*>((const uint16_t*) ws_ + c * N + d);
-                        sw = make_float2(__uint_as_float(b2 << 16), __uint_as_float(b2 & 0xffff0000u));
-                    } else {
-                        sw = *reinterpret_cast<const float2*>((const float*) ws_ + c * N + d);
-                    }
-                    const float g0 = (float) acc[mt][c][db][rh * 2] * sa * sw.x;
-                    const float g1 = (float) acc[mt][c][db][rh * 2 + 1] * sa * sw.y;
-                    const float x0 = r.x * rsc[c] * wv.x, x1 = r.y * rsc[c] * wv.y;
-                    s0 = fmaf(x0, sigm(g0), s0);
-                    s1 = fmaf(x1, sigm(g1), s1);
-                }
-                s0 /= (float) HC;
-                s1 /= (float) HC;
-                const int64_t i = t * N + d;
-                if (mixed) *reinterpret_cast<float2*>(mixed + i) = make_float2(s0, s1);
-                if (mixed16) *reinterpret_cast<uint32_t*>(mixed16 + i) = (uint32_t) bf(s0) | ((uint32_t) bf(s1) << 16);
-                if (mixed_h) *reinterpret_cast<uint32_t*>(mixed_h + i) = (uint32_t) hf(s0) | ((uint32_t) hf(s1) << 16);
+        for (int c = 0; c < HC; ++c) {
+            const float2 r = rv2(R + t * D + c * N + d);
+            const float2 wv = *reinterpret_cast<const float2*>(w + c * N + d);
+            float2 sw;
+            if constexpr (F8) {
+                const uint32_t b2 = *reinterpret_cast<const uint32_t*>((const uint16_t*) ws_ + c * N + d);
+                sw = make_float2(__uint_as_float(b2 << 16), __uint_as_float(b2 & 0xffff0000u));
+            } else {
+                sw = *reinterpret_cast<const float2*>((const float*) ws_ + c * N + d);
             }
+            const float g0 = (float) acc[mt][c][db][rh * 2] * sa * sw.x;
+            const float g1 = (float) acc[mt][c][db][rh * 2 + 1] * sa * sw.y;
+            const float x0 = r.x * rsc[c] * wv.x, x1 = r.y * rsc[c] * wv.y;
+            s0 = fmaf(x0, sigm(g0), s0);
+            s1 = fmaf(x1, sigm(g1), s1);
         }
+        s0 /= (float) HC;
+        s1 /= (float) HC;
+        const int64_t i = t * N + d;
+        if (mixed) *reinterpret_cast<float2*>(mixed + i) = make_float2(s0, s1);
+        if (mixed16) *reinterpret_cast<uint32_t*>(mixed16 + i) = (uint32_t) bf(s0) | ((uint32_t) bf(s1) << 16);
+        if (mixed_h) *reinterpret_cast<uint32_t*>(mixed_h + i) = (uint32_t) hf(s0) | ((uint32_t) hf(s1) << 16);
+    };
+    if (hc_ilp_order) {
+#pragma unroll
+        for (int db = 0; db < 2; ++db)
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int rh = 0; rh < 2; ++rh) epi(mt, rh, db);
+    } else {
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int rh = 0; rh < 2; ++rh)
+#pragma unroll
+                for (int db = 0; db < 2; ++db) epi(mt, rh, db);
+    }
 }
 // gr_silu then i8::quantize of its BF16 rows (i8_rows.cuh: the same codes and scale): a warp per token
 // F8: E4M3 codes of the FP32 values with the scale amax / 448 (fp8_a8_quantize's), in place of the int8 image of the
@@ -1072,6 +1084,9 @@ bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, co
                float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     return gr_up_mix_t(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
 }
+#include "gr_split.inc"
+#include "h4_split.inc"
+
 template <bool F8>
 void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const void* ws, const uint16_t* R,
                    const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
@@ -1080,13 +1095,40 @@ void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, con
     gr_silu_q_kernel<F8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(lo, lq, ls, T);
     check("gr_silu_q");
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
-    gr_up_mix_q_kernel<F8><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16,
-                                                                          mixed_h, T);
+    const bool ilp = [] {
+        const char* e = std::getenv("BASALT_HC_ILP_ORDER");
+        return e != nullptr && e[0] == '1';
+    }();
+    if (basalt::core::diagnostics().gr_up_split.on) {   // H4's harness: real inputs, both cards, then maybe exit
+        if (ilp)
+            h4::run<F8, true>(lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, (cudaStream_t) stream);
+        else
+            h4::run<F8, false>(lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, (cudaStream_t) stream);
+    }
+    if (ilp)
+        gr_up_mix_q_kernel<F8, true><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lq, ls, wq, ws, R, rs, w_norm, mixed,
+                                                                                   mixed16, mixed_h, T, 0);
+    else
+        gr_up_mix_q_kernel<F8, false><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lq, ls, wq, ws, R, rs, w_norm, mixed,
+                                                                                    mixed16, mixed_h, T, 0);
     check("gr_up_mix_q");
 }
 void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const float* ws, const uint16_t* R, const float* rs,
                  const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
     gr_up_mix_q_t<false>(lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
+}
+bool gr_up_mix_split(int64_t layer, const float* lo, int8_t* lq, float* ls, const int8_t* wq, const void* ws,
+                     const uint16_t* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16,
+                     uint16_t* mixed_h, int64_t T, void* stream, bool f8) {
+    const bool ilp = [] {
+        const char* e = std::getenv("BASALT_HC_ILP_ORDER");
+        return e != nullptr && e[0] == '1';
+    }();
+    if (f8)
+        return ilp ? grs::run<true, true>(layer, lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, (cudaStream_t) stream)
+                   : grs::run<true, false>(layer, lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, (cudaStream_t) stream);
+    return ilp ? grs::run<false, true>(layer, lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, (cudaStream_t) stream)
+               : grs::run<false, false>(layer, lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, (cudaStream_t) stream);
 }
 void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R,
                   const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,

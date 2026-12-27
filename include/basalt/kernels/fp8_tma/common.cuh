@@ -118,6 +118,7 @@ __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float&
 // On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
 // UE8M0 0x7f is exactly 1: preserve the raw E4M3 dot product and keep the callers'
 // existing row scales in FP32 after the MMA. No operand repacking is needed.
+template <bool Bits = false>
 __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                              unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -135,7 +136,13 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
     // no FP8 tensor cores below sm_120: E4M3 -> bf16 (exact) and two BF16 mmas over k 0-15 / 16-31. The k order is
     // relabeled alike in A and B so each thread's own four E4M3 bytes fill one BF16 mma's slots; the products pair
     // the same source values, so the sums are the 8-bit mma's.
-    const auto pair = [](unsigned w, int by) { return e4m3x2_bf16x2((w >> (8 * by)) & 0xffffu); };
+    const auto pair = [](unsigned w, int by) {
+        const unsigned v = (w >> (8 * by)) & 0xffffu;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+        if constexpr (Bits) return e4m3x2_bf16x2_bits(v);   // the bit route only where the emulation exists
+#endif
+        return e4m3x2_bf16x2(v);
+    };
     mma_bf16(c0, c1, c2, c3, pair(a0, 0), pair(a1, 0), pair(a0, 2), pair(a1, 2), pair(b0, 0), pair(b0, 2));
     mma_bf16(c0, c1, c2, c3, pair(a2, 0), pair(a3, 0), pair(a2, 2), pair(a3, 2), pair(b1, 0), pair(b1, 2));
 #endif

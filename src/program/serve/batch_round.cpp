@@ -439,6 +439,39 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             if (fin != nullptr) std::fflush(f);
         }
     }
+    if (!basalt::core::diagnostics().dec_profile.empty()) {
+        // --dec-profile: one CSV row per window, the spans and parts the round already measured (cumulative
+        // adapt counters are diffed by the analyzer)
+        static FILE* const pf = basalt::platform::open_file_utf8(basalt::core::diagnostics().dec_profile, "a");
+        static bool header = false;
+        static int64_t row_id = 0, win_no[64] = {};
+        if (pf != nullptr) {
+            const auto msd = [](Clock::time_point x, Clock::time_point y) {
+                return std::chrono::duration<double, std::milli>(y - x).count();
+            };
+            int64_t& wn = win_no[b < 64 ? b : 0];
+            if (w.reading) wn = 0;
+            ++wn;
+            const Clock::time_point now = Clock::now();
+            const Clock::time_point tw0 = w.tw0 != Clock::time_point{} ? w.tw0 : w.round0;
+            const Clock::time_point tw1 = w.tw1 != Clock::time_point{} ? w.tw1 : now;
+            const auto adapt = slot_session(b).decode_adapt_stats();
+            if (!header) {
+                header = true;
+                std::fprintf(pf, "win,slot,req_win,T,accepted,proposed,rejected,source,drafting,solo,reading,draft_pre_ms,"
+                                 "verify_ms,tail_ms,win_ms,gpu_wait_ms,host_ms,launch_ms,cpu_offload_ms,side_gpu_wait_ms,"
+                                 "side_cpu_ms,adapt_in_mib,adapt_out_mib,adapt_worker_ms,kept\n");
+            }
+            std::fprintf(pf, "%lld,%d,%lld,%d,%d,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
+                             "%.2f,%.2f,%.3f,%d\n",
+                         (long long) ++row_id, b, (long long) wn, w.T, w.a, std::max(0, w.T - 1),
+                         std::max(0, w.T - 1 - w.a), w.from_sfx ? 1 : (w.from_grammar ? 2 : 0), (int) w.drafting,
+                         (int) w.solo, (int) w.reading, msd(w.round0, tw0), msd(tw0, tw1), msd(tw1, now), w.win_ms,
+                         w.parts.gpu_wait_ms, w.parts.host_ms, w.parts.launch_ms, w.parts.cpu_offload_ms,
+                         w.parts.side_gpu_wait_ms, w.parts.side_cpu_ms, (double) adapt.in_bytes / 1048576.0,
+                         (double) adapt.out_bytes / 1048576.0, (double) adapt.worker_ns / 1e6, w.kept);
+        }
+    }
     if (fin != nullptr) end_slot(b, fin);
     std::fflush(stdout);
     return true;

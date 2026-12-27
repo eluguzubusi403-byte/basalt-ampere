@@ -16,6 +16,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -26,6 +27,7 @@
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/kernels/launch_marks.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -129,6 +131,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
     basalt::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
     basalt::kernels::hc_fused_init();
+    basalt::kernels::launch_marks_init();   // J9-A: the mark pool, before any graph capture
+    // BASALT_HC_WCACHE: decode the down weights once, now that they are loaded and before any graph capture
+    if (basalt::kernels::hc_fp8_mix_wcache_wanted())
+        for (const auto& [name, c] : hc_fp8_all())
+            if (const WeightRef* r = wt.find(name); r != nullptr && r->data != nullptr)
+                basalt::kernels::hc_fp8_mix_wcache_build(r->data, (int) c.rows, (int) c.cols);
     basalt::kernels::wait_abort_init();
     basalt::kernels::mid_chain_init();
     wt_ = &wt;
@@ -305,6 +313,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const size_t np = (size_t) g.n_layers * kProfPer + 8;
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
+    }
+    f2_on_ = prof_on_ && basalt::core::f2_timing_requested();
+    if (f2_on_) {
+        const size_t np = (size_t) g.n_layers * kF2Per;
+        if (cudaMalloc((void**) &f2_, np * 8) != cudaSuccess) { f2_on_ = false; f2_ = nullptr; cudaGetLastError(); }
+        else { cudaMemset(f2_, 0, np * 8); f2_h_.assign(np, 0); }
     }
     Bump real;
     real.base = (uint8_t*) arena_;

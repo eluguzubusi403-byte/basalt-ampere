@@ -181,8 +181,21 @@ void QfnEngine::at_exit() {
     ba_join();
     apply_pending(true);
     (void) xq_drain();
-    for (int st = 0; st < std::max(n_stages, 1); ++st)
+    for (int st = 0; st < std::max(n_stages, 1); ++st) {
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());
+        // --profile: the per-kernel stage table of the windows, from the verifiers they ran on (read once here, at
+        // the request's end, so nothing in the window path waits for a stamp)
+        if (basalt::core::diagnostics().profile)
+            for (basalt::core::Verifier* v = &stage_verb(st); v != nullptr; v = v->next_stage()) {
+                const std::string pr = v->profile_report();
+                if (!pr.empty()) basalt::log::raw("basalt GPU stages (ms/window) batch stage %d:%s\n", st, pr.c_str());
+            }
+        if (basalt::core::diagnostics().profile)
+            for (basalt::core::Verifier* v = &stage_ver(st); v != nullptr; v = v->next_stage()) {
+                const std::string pr = v->profile_report();
+                if (!pr.empty()) basalt::log::raw("basalt GPU stages (ms/window) solo stage %d:%s\n", st, pr.c_str());
+            }
+    }
     save_profile("exit");   // QUIT, or the server closed stdin
 }
 

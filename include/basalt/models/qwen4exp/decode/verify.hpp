@@ -111,6 +111,20 @@ struct DecodeEvents {
 };
 DecodeEvents& decode_events();
 
+/// --f2 timing: the launches of a QSA layer's prelude that get start/end GPU stamps (two slots each).
+enum F2Launch : int {
+    kF2Q8 = 0, kF2QProj, kF2IdxK, kF2QPost2, kF2IdxQ, kF2KvPostIdx, kF2VProj, kF2KProj, kF2KvPostK,
+    kF2Scores, kF2TopK, kF2QPost1, kF2Count
+};
+constexpr int kF2Per = 32;   // stamps a layer: two a launch
+/// One replay of one layer as the stamps see it (ns; the clock is the device's, never mixed across devices).
+struct F2Replay {
+    int64_t replay, layer, T, makespan, crit, busy, union_busy;
+    int64_t busy_stream[4];   // cs, qs_[0], qs_[1], qs_[2]
+};
+/// Whether BASALT_F2_TIMING asks for the per-launch stamps (read once).
+bool f2_timing_requested();
+
 class Verifier {
 public:
     /// Called before a batch window's graphs are captured (they take device memory): the engine makes `bytes` of room above
@@ -571,7 +585,8 @@ private:
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[basalt::kernels::kVerifyMaxT] = {};
     bool capture_batch(int R, std::string& err);
-    void collect_profile();   // --profile: add the last window's stamps to prof_sum_
+    void collect_profile(int64_t T);   // --profile: add the last window's stamps to prof_sum_ (T for --f2 rows)
+    void f2_dump();                    // --f2 timing: write the CSV summaries collected so far
     bool capture_commit_batch(int R, std::string& err);
     bool stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0, std::string& err);
     /// A zero-doorbell batch window's PLE rows are gathered after its graph is launched (the graph reads them behind the hand-off's
@@ -633,7 +648,15 @@ private:
     unsigned long long* prof_ = nullptr;              // device: n_layers * kProfPer + 4 stamps
     std::vector<unsigned long long> prof_h_;
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
+    std::vector<int64_t> prof_samp_[2][kProfPer];   // the same stages per window (BASALT_PROF_CSV: median/p95)
     int64_t prof_windows_ = 0;
+    // --f2 timing: per-launch stamps of the QSA prelude (needs --profile), read back every window. The replay id is
+    // the host's read-back counter, never a capture-time id; stamps of different devices are never subtracted.
+    bool f2_on_ = false;
+    unsigned long long* f2_ = nullptr;               // device: n_layers * kF2Per stamps
+    std::vector<unsigned long long> f2_h_;
+    std::vector<int64_t> f2_dur_[kF2Count][9];       // each launch's duration samples (ns), by real T (0 = unknown)
+    std::vector<F2Replay> f2_rep_;
 
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;

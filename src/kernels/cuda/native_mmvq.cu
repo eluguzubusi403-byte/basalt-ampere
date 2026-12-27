@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/launch_marks.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/dp4a.hpp"
@@ -145,11 +146,16 @@ __device__ __forceinline__ float warp_max(float x) {
     return x;
 }
 
+// J9-A pilot: thread-0 entry/exit marks (BASALT_LAUNCH_MARKS, default off); the helpers are in launch_marks.hpp.
+template <bool Marked>
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
-                                           Q81Block* __restrict__ y, int n_in) {
+                                           Q81Block* __restrict__ y, int n_in,
+                                           [[maybe_unused]] LaunchMarkArgs mk = {}) {
+    [[maybe_unused]] unsigned long long mark_k = 0;
     pdl_launch_dependents();
     pdl_wait();
+    if constexpr (Marked) lm_enter(mk, mark_k);
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
     const float xi = x[i];
@@ -159,6 +165,7 @@ __global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
     const int8_t q = q8_1_quant(xi, d, amax);
     y[i / Q8K].qs[i % Q8K] = q;
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+    if constexpr (Marked) lm_exit(mk, mark_k);
 }
 
 __launch_bounds__(QUANT_THREADS, 1)
@@ -2093,8 +2100,13 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     // ncols * n_in elements: every 32-element block stays inside one column.
     const int n_total = n_in * ncols;
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
-    launch_pdl(native_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream), x,
-               static_cast<Q81Block*>(x_q8_1), n_total);
+    const LaunchMarkArgs mk = launch_mark_args(MarkKernel::q8_in, (int) blocks);
+    if (mk.rows != nullptr)
+        launch_pdl(native_quantize_q8_1_kernel<true>, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream), x,
+                   static_cast<Q81Block*>(x_q8_1), n_total, mk);
+    else
+        launch_pdl(native_quantize_q8_1_kernel<false>, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream), x,
+                   static_cast<Q81Block*>(x_q8_1), n_total, LaunchMarkArgs{});
     launch_check();
 }
 
@@ -2348,7 +2360,7 @@ void native_shexp_q6k(const float* x, void* x_q8_1, const void* w_gate, const vo
     const dim3 grid((unsigned) n_ff, 3u);
     const auto* xq = static_cast<const Q81Block*>(x_q8_1);
     const unsigned qb = unsigned((n_embd + QUANT_THREADS - 1) / QUANT_THREADS);
-    native_quantize_q8_1_kernel<<<qb, QUANT_THREADS, 0, s>>>(x, static_cast<Q81Block*>(x_q8_1), n_embd);
+    native_quantize_q8_1_kernel<false><<<qb, QUANT_THREADS, 0, s>>>(x, static_cast<Q81Block*>(x_q8_1), n_embd);
 #define SHEXP_GU(N) case N: shexp_q6k_gu_kernel<N><<<grid, threads, 0, s>>>(x, xq, wg, wu, w_gate_inp, gate, up, g, n_embd, n_ff); break
     switch (mmvf_block_size(n_embd)) {
         SHEXP_GU(32); SHEXP_GU(64); SHEXP_GU(96); SHEXP_GU(128);
@@ -2513,9 +2525,11 @@ template<int CT, int CG, int RW> constexpr int kQcStageBytes = (8 * CT * CG + 16
 // a step, not once a fragment)
 template<int CT, int CG, int RW> constexpr int kQcSmemBytes = kQcStages<CT, CG> * kQcStageBytes<CT, CG, RW> + 4 * (8 * CT * CG + 16 * RW) * 4;
 
-template<int CT, int CG, int RW, int MT>
-__global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8Planes w, SegArgs a, int n_in, int ncols, float softcap) {
+template<int CT, int CG, int RW, int MT, bool Marked = false>
+__global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8Planes w, SegArgs a, int n_in, int ncols, float softcap,
+                                                                            [[maybe_unused]] LaunchMarkArgs mk = {}) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    [[maybe_unused]] unsigned long long mark_k = 0;
     constexpr int NS = kQcStages<CT, CG>, ROWS = 16 * RW, COLS = 8 * CT * CG, SB = kQcStageBytes<CT, CG, RW>, NT = 32 * CG * RW / MT;
     extern __shared__ __align__(128) uint8_t qc_smem[];
     const SegPick p = seg_pick(a, int(blockIdx.y));
@@ -2558,6 +2572,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
     for (int j = 0; j < NS && j < steps; ++j) request(j, j, false);
     pdl_launch_dependents();
     pdl_wait();
+    if constexpr (Marked) lm_enter(mk, mark_k);
     for (int j = 0; j < NS; ++j) {
         if (j < steps) request(j, j, true);
         qc_commit();
@@ -2639,6 +2654,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
                     w.row_scales != nullptr ? __fmul_rn(v, w.row_scales[p.row0 + row]) : qc_out(v, softcap);
             }
         }
+    if constexpr (Marked) lm_exit(mk, mark_k);
 #elif defined(__CUDA_ARCH__)
     __trap();
 #endif
@@ -2711,10 +2727,11 @@ __device__ __forceinline__ uint4 i8_stream16(const void* p) {
 }
 // SW: the input is silu(gate) * up, quantized by each block into its shared memory after the grid dependency wait
 // with native_swiglu_quantize_q8_1_kernel's arithmetic (a warp a block), so its q8_1 has that kernel's bits
-template<int NC, bool SW = false>
+template<int NC, bool SW = false, bool Marked = false>
 // x, gate and up are the launch before's outputs: no __restrict__, so none of their loads moves above pdl_wait
 __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const Q81Block* x, int n_in, const float* gate,
-                                                                const float* up) {
+                                                                const float* up, [[maybe_unused]] LaunchMarkArgs mk = {}) {
+    [[maybe_unused]] unsigned long long mark_k = 0;
     extern __shared__ Q81Block i8row_xs[];
     const int bx = int(blockIdx.x), k = bx < m.end[0] ? 0 : bx < m.end[1] ? 1 : 2;
     const int lane = threadIdx.x & 31, row = (bx - (k == 0 ? 0 : m.end[k - 1])) * 4 + int(threadIdx.x >> 5);
@@ -2735,6 +2752,7 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
         if (s0 == 0) {
             pdl_launch_dependents();
             pdl_wait();
+            if constexpr (Marked) lm_enter(mk, mark_k);
             if constexpr (SW) {
                 // four of a warp's blocks at a time, their gate and up loads all in flight before the first reduction
                 constexpr int U = 4;
@@ -2793,21 +2811,34 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
         const float s23 = __shfl_down_sync(0xffffffffu, s01, 2);
         if (valid && lane == 0) m.y[k][(size_t) c * n_out + row] = __fmul_rn(__fadd_rn(s01, s23), sc);
     }
+    if constexpr (Marked) lm_exit(mk, mark_k);
 }
 
 template<int CT, int CG, int RW, int MT>
 void launch_q8p_chain_as(Q8Planes w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
-    static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
+    static std::atomic<bool> raised[64], raised_m[64];   // the shared-memory opt-in is per device and instantiation
     int dev = 0;
     cudaGetDevice(&dev);
+    constexpr int COLS = 8 * CT * CG;
+    const LaunchMarkArgs mk = launch_mark_args(launch_mark_tag(), (int) ((ncols + COLS - 1) / COLS) * tiles);
     if (!raised[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT>, cudaFuncAttributeMaxDynamicSharedMemorySize, kQcSmemBytes<CT, CG, RW>) != cudaSuccess)
             throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
         raised[dev].store(true, std::memory_order_release);
     }
-    constexpr int COLS = 8 * CT * CG;
-    launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
-               kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap);
+    const dim3 grid(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), block(32 * CG * RW / MT);
+    if (mk.rows != nullptr) {
+        if (!raised_m[dev].load(std::memory_order_acquire)) {
+            if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kQcSmemBytes<CT, CG, RW>) != cudaSuccess)
+                throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
+            raised_m[dev].store(true, std::memory_order_release);
+        }
+        launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT, true>, grid, block, kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols,
+                   softcap, mk);
+        return;
+    }
+    launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT>, grid, block, kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap,
+               LaunchMarkArgs{});
 }
 
 // The card's SMs, once per device
@@ -2912,7 +2943,10 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     validate_pointer(x_q8_1);
     validate_stream(stream);
     if (ncols > 3 || n_in % 512 != 0) {   // the tensor-core tiles (or the 8-block steps): the same chain, a launch each
-        for (int i = 0; i < n; ++i) native_i8row_mmvq(mats[i].w, x_q8_1, mats[i].y, n_in, mats[i].n_out, ncols, stream);
+        for (int i = 0; i < n; ++i) {
+            const LaunchMarkTag tag(i == 0 ? MarkKernel::q8p_gate : MarkKernel::q8p_up);   // J9-G: the pair told apart
+            native_i8row_mmvq(mats[i].w, x_q8_1, mats[i].y, n_in, mats[i].n_out, ncols, stream);
+        }
         return;
     }
     I8Mats m{};
@@ -2932,11 +2966,16 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     }
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    switch (ncols) {
-    case 1: launch_pdl(native_i8row_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
-    case 2: launch_pdl(native_i8row_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
-    default: launch_pdl(native_i8row_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
-    }
+    const auto go = [&]<bool Marked>(LaunchMarkArgs mkarg) {
+        switch (ncols) {
+        case 1: launch_pdl(native_i8row_gemv_kernel<1, false, Marked>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr, mkarg); break;
+        case 2: launch_pdl(native_i8row_gemv_kernel<2, false, Marked>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr, mkarg); break;
+        default: launch_pdl(native_i8row_gemv_kernel<3, false, Marked>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr, mkarg); break;
+        }
+    };
+    const LaunchMarkArgs mk = launch_mark_args(MarkKernel::i8row_gemv, (int) end);
+    if (mk.rows != nullptr) go.template operator()<true>(mk);
+    else go.template operator()<false>(LaunchMarkArgs{});
     launch_check();
 }
 
@@ -2963,11 +3002,16 @@ void native_i8row_swiglu_down(const float* gate, const float* up, const void* we
     }
     const auto s = static_cast<cudaStream_t>(stream);
     const size_t smem = std::size_t(ncols) * (n_in / 32) * sizeof(Q81Block);
-    switch (ncols) {
-    case 1: launch_pdl(native_i8row_gemv_kernel<1, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
-    case 2: launch_pdl(native_i8row_gemv_kernel<2, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
-    default: launch_pdl(native_i8row_gemv_kernel<3, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
-    }
+    const LaunchMarkArgs mk = launch_mark_args(MarkKernel::fused_down, (int) end);   // J9-I: whole fused kernel
+    const auto go = [&]<bool Marked>(LaunchMarkArgs mkarg) {
+        switch (ncols) {
+        case 1: launch_pdl(native_i8row_gemv_kernel<1, true, Marked>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up, mkarg); break;
+        case 2: launch_pdl(native_i8row_gemv_kernel<2, true, Marked>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up, mkarg); break;
+        default: launch_pdl(native_i8row_gemv_kernel<3, true, Marked>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up, mkarg); break;
+        }
+    };
+    if (mk.rows != nullptr) go.template operator()<true>(mk);
+    else go.template operator()<false>(LaunchMarkArgs{});
     launch_check();
 }
 
@@ -2988,6 +3032,32 @@ void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
     const int row0 = 0;
     const Q81Block* xs = static_cast<const Q81Block*>(x_q8_1);
     launch_q8p_chain({codes, nullptr, rs}, &row0, &n_out, &xs, &y, 1, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f);
+    launch_check();
+}
+
+void native_i8row_mmvq_chain(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    validate_planes_shape(n_in, ncols, 32);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: the chain needs K a multiple of 256");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    if (((uintptr_t) weights & 15) != 0 || ((uintptr_t) x_q8_1 & 15) != 0)
+        throw std::invalid_argument("native MMVQ: the chain needs 16-byte aligned rows");
+    const auto* codes = static_cast<const int8_t*>(weights);
+    const auto* rs = reinterpret_cast<const float*>(codes + std::size_t(n_out) * n_in);
+    SegArgs a{};
+    const int rows = 32;   // launch_q8p_chain_as<1, 1, 2, 1>: 16 * RW
+    const int blocks = (n_out + rows - 1) / rows;
+    for (int i = 0; i < 3; ++i) {
+        a.end[i] = blocks;
+        a.row0[i] = 0;
+        a.n_out[i] = n_out;
+        a.x[i] = static_cast<const Q81Block*>(x_q8_1);
+        a.y[i] = y;
+    }
+    launch_q8p_chain_as<1, 1, 2, 1>({codes, nullptr, rs}, a, blocks, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f);
     launch_check();
 }
 

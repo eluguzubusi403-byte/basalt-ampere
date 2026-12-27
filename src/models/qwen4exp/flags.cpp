@@ -137,6 +137,29 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--force-zero-doorbell") basalt::core::diagnostics().zero_doorbell = true;
     else if (a == "--decode-timing") basalt::core::diagnostics().decode_timing = true;
     else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
+    else if (a == "--dec-profile") basalt::core::diagnostics().dec_profile = args.next("--dec-profile");
+    else if (a == "--test-gr-up-split" || a == "--test-gr-up-tiles-gpu0") {
+        auto& t = basalt::core::diagnostics().gr_up_split;
+        t.on = true;
+        const char* v = args.peek();   // an optional colon-separated list of tile counts
+        if (v != nullptr && v[0] >= '0' && v[0] <= '9') {
+            const std::string list = args.next(a.c_str());
+            t.tiles.clear();
+            for (size_t at = 0; at < list.size();) {
+                size_t end = list.find(':', at);
+                if (end == std::string::npos) end = list.size();
+                t.tiles.push_back(std::atoi(list.substr(at, end - at).c_str()));
+                at = end + 1;
+            }
+        }
+    }
+    else if (a == "--test-gr-up-repeats") basalt::core::diagnostics().gr_up_split.repeats = std::atoi(args.next("--test-gr-up-repeats"));
+    else if (a == "--test-gr-up-warmup") basalt::core::diagnostics().gr_up_split.warmup = std::atoi(args.next("--test-gr-up-warmup"));
+    else if (a == "--test-gr-up-helper") basalt::core::diagnostics().gr_up_split.helper = std::atoi(args.next("--test-gr-up-helper"));
+    else if (a == "--test-gr-up-skip") basalt::core::diagnostics().gr_up_split.skip = std::atoi(args.next("--test-gr-up-skip"));
+    else if (a == "--test-gr-up-no-check") basalt::core::diagnostics().gr_up_split.check = false;
+    else if (a == "--test-gr-up-no-exit") basalt::core::diagnostics().gr_up_split.exit_after = false;
+    else if (a == "--test-gr-up-exit") basalt::core::diagnostics().gr_up_split.exit_after = true;
     else if (a == "--exp") {
         const std::string list = args.next("--exp");   // NAME=VALUE[,NAME=VALUE...]
         for (size_t at = 0; at < list.size();) {

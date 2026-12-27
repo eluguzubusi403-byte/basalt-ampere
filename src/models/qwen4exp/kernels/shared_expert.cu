@@ -23,6 +23,7 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/quantize_act.hpp"
+#include "basalt/kernels/launch_marks.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_gemv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -87,15 +88,20 @@ __global__ void moe_combine_kernel(const float* __restrict__ parts, const float*
 }  // namespace
 
 namespace {
-__global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {
+template <bool Marked = false>
+__global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* __restrict__ g, int n,
+                                          [[maybe_unused]] LaunchMarkArgs mk = {}) {
+    [[maybe_unused]] unsigned long long mark_k = 0;
     pdl_launch_dependents();
     pdl_wait();
+    if constexpr (Marked) lm_enter(mk, mark_k);
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const float gt = __fdividef(1.0f, 1.0f + __expf(-g[t]));
         out[(size_t) t * n + i] *= gt;
     }
+    if constexpr (Marked) lm_exit(mk, mark_k);
 }
 
 constexpr bool fused_swiglu_q81_enabled() { return true; }
@@ -111,7 +117,10 @@ void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* 
         return;
     }
     native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    {
+        const LaunchMarkTag tag(MarkKernel::q8p_down);   // J9-G: the down projection's own label
+        native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    }
 }
 }  // namespace
 
@@ -150,12 +159,20 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
     if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
-        launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
-                   dim3(THREADS), 0, cs, out, g, (int) n_embd);
+        const dim3 sgrid((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok);
+        const LaunchMarkArgs mks = launch_mark_args(MarkKernel::sigmoid_gate, (int) (sgrid.x * sgrid.y));
+        if (mks.rows != nullptr)
+            launch_pdl(sigmoid_scale_rows_kernel<true>, sgrid, dim3(THREADS), 0, cs, out, g, (int) n_embd, mks);
+        else
+            launch_pdl(sigmoid_scale_rows_kernel<false>, sgrid, dim3(THREADS), 0, cs, out, g, (int) n_embd, LaunchMarkArgs{});
     } else {
         if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
-        sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), 1u), THREADS, 0, cs>>>(
-            out, g, (int) n_embd);
+        const dim3 sgrid((unsigned) ((n_embd + THREADS - 1) / THREADS), 1u);
+        const LaunchMarkArgs mks = launch_mark_args(MarkKernel::sigmoid_gate, (int) sgrid.x);
+        if (mks.rows != nullptr)
+            sigmoid_scale_rows_kernel<true><<<sgrid, THREADS, 0, cs>>>(out, g, (int) n_embd, mks);
+        else
+            sigmoid_scale_rows_kernel<false><<<sgrid, THREADS, 0, cs>>>(out, g, (int) n_embd, LaunchMarkArgs{});
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));

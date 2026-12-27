@@ -30,6 +30,7 @@
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/kernels/launch_marks.hpp"
 #include <algorithm>
 #include <exception>
 #include <string>
@@ -361,9 +362,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         cudaStreamWaitEvent(sh_stream, v_.ev_fork_, 0);
         if (sh_read) cudaStreamWaitEvent(v_.sh_hi2_, v_.ev_fork_, 0);
     }
+    kernels::LaunchMarkScope lm_scope((int) l, n);   // J9-A: the mark namespace of the router + chain (no-op when off)
     // the window's rows routed in 2 launches (one router GEMV reading the weight once, one top-10) instead of 2
     // per token; every row's arithmetic is the single-token call's
     // the zero-doorbell graph's plan written by the router's own launch
+    if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + 15), cs);   // end of the HC read, start of the router
     const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
     // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
     // not where the shared expert's fused one-token kernel dots it

@@ -20,10 +20,11 @@ namespace {
 constexpr int kN = 1 << 16;
 
 // i: two E4M3 bytes
-__global__ void e4m3(unsigned* got, unsigned* alt) {
+__global__ void e4m3(unsigned* got, unsigned* alt, unsigned* bit) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     got[i] = bk::e4m3x2_bf16x2(i);
     alt[i] = bk::e4m3x2_bf16x2_via_f16(i);
+    bit[i] = bk::e4m3x2_bf16x2_bits(i);
 }
 
 // the word for i: byte k is the low byte of i plus 37 k, so every byte position sees all 256 values; the high byte of i
@@ -89,20 +90,29 @@ void check(const char* what, unsigned in, int half, unsigned got, unsigned alt, 
 int main() {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
-    unsigned *got, *alt;
+    unsigned *got, *alt, *bit;
     if (cudaMalloc(&got, 4 * kN * sizeof(unsigned)) != cudaSuccess ||
-        cudaMalloc(&alt, 4 * kN * sizeof(unsigned)) != cudaSuccess)
+        cudaMalloc(&alt, 4 * kN * sizeof(unsigned)) != cudaSuccess ||
+        cudaMalloc(&bit, 4 * kN * sizeof(unsigned)) != cudaSuccess)
         return 77;
-    std::vector<unsigned> g(4 * kN), a(4 * kN);
+    std::vector<unsigned> g(4 * kN), a(4 * kN), bt(4 * kN);
 
-    e4m3<<<kN / 256, 256>>>(got, alt);
+    e4m3<<<kN / 256, 256>>>(got, alt, bit);
     if (cudaMemcpy(g.data(), got, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess ||
-        cudaMemcpy(a.data(), alt, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cudaMemcpy(a.data(), alt, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(bt.data(), bit, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
         std::printf("FAIL: e4m3 kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
         return 1;
     }
     for (unsigned i = 0; i < kN; ++i)
         for (int half = 0; half < 2; ++half) check("e4m3x2", i, half, g[i], a[i], e4m3f(i >> (8 * half)));
+    int cc_major = 0, cc_minor = 0;
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
+    cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, 0);
+    if (cc_major * 10 + cc_minor < 89)   // where the bit route is selected: every pair against the current path
+        for (unsigned i = 0; i < kN; ++i)
+            if (bt[i] != g[i] && fails++ < 8)
+                std::printf("FAIL e4m3x2 bits input 0x%x: bits 0x%08x, current 0x%08x\n", i, bt[i], g[i]);
     std::printf("e4m3x2: NaN 0x7f -> 0x%04x, 0xff -> 0x%04x\n", g[0x7f] & 0xffffu, g[0xff] & 0xffffu);
 
     e2m1<<<kN / 256, 256>>>(got, alt);

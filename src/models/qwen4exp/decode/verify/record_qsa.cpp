@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include <cstdlib>
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -102,17 +103,36 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     if (qsaf_wide) {
         {
             PdlScope ps(pdl);   // after the hc read
-            if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+            if (!read_q8) {
+                f2(l, 2 * kF2Q8, cs);
+                native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+                f2(l, 2 * kF2Q8 + 1, cs);
+            }
         }
         cudaEventRecord(v_.qev_[0], cs);
         for (cudaStream_t q : v_.qs_) cudaStreamWaitEvent(q, v_.qev_[0], 0);
+        // BASALT_Q8P_T3 / BASALT_Q8P_T2=1: this projection, at exactly three (two) columns, takes the tensor-core
+        // chain the four-column window already runs (the same bits by the multi_exact contract), instead of the
+        // narrow dp4a gemv.
+        static const bool t3_chain = [] {
+            const char* e = std::getenv("BASALT_Q8P_T3");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        static const bool t2_chain = [] {
+            const char* e = std::getenv("BASALT_Q8P_T2");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
         auto launch_wq = [&] {
             PdlScope pq(pdl);   // after the q8_1 kernel
-            if (qhalf)
+            f2(l, 2 * kF2QProj, cs);
+            if (((t3_chain && n == 3) || (t2_chain && n == 2)) && wq->native_type == kNativeI8Row)
+                native_i8row_mmvq_chain(wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
+            else if (qhalf)
                 qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 0,
                                0, cs);
             else
                 dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
+            f2(l, 2 * kF2QProj + 1, cs);
         };
         // --exp qsa_kv_after_q=1: K and V start after the query projection. Their GEMMs cannot share an SM with its
         // tiles; queued beside it they may hold back the selection's small kernels. The same bits.
@@ -123,31 +143,41 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         {
             PdlScope pz(pdl, true);
+            f2(l, 2 * kF2IdxQ, v_.qs_[1]);
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, v_.qs_[1]);
+            f2(l, 2 * kF2IdxQ + 1, v_.qs_[1]);
         }
         {
             QsaDecQPost qi2 = q_post_args();
             qi2.part = 2;
+            f2(l, 2 * kF2QPost2, v_.qs_[1]);
             qsa_dec_q_post(qi2, n, s, rope_scaling(), v_.qs_[1]);
+            f2(l, 2 * kF2QPost2 + 1, v_.qs_[1]);
         }
         cudaEventRecord(v_.qev_[4], v_.qs_[1]);
         if (kv_after_q) cudaStreamWaitEvent(v_.qs_[1], v_.qev_[0], 0);
         {
             PdlScope pz(pdl, true);
+            f2(l, 2 * kF2VProj, v_.qs_[1]);
             dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD),
                        n, v_.qs_[1]);
+            f2(l, 2 * kF2VProj + 1, v_.qs_[1]);
         }
         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
         {
             PdlScope pz(pdl, true);
+            f2(l, 2 * kF2IdxK, v_.qs_[2]);
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID,
                                       n, v_.qs_[2]);
+            f2(l, 2 * kF2IdxK + 1, v_.qs_[2]);
         }
         {
             QsaDecKvPost ia = kv_post_args();
             ia.part = 2;
+            f2(l, 2 * kF2KvPostIdx, v_.qs_[2]);
             kv_post(ia, v_.qs_[2]);
+            f2(l, 2 * kF2KvPostIdx + 1, v_.qs_[2]);
         }
         cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
         if (v_.batch_rec_) {
@@ -156,24 +186,32 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         } else {
             {
                 PdlScope pb(pdl);   // after the indexer query post
+                f2(l, 2 * kF2Scores, v_.qs_[2]);
                 qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_,
                                  v_.qs_[2], -1, true);
+                f2(l, 2 * kF2Scores + 1, v_.qs_[2]);
             }
             PdlScope pt(pdl);   // after the scores kernel
+            f2(l, 2 * kF2TopK, v_.qs_[2]);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            f2(l, 2 * kF2TopK + 1, v_.qs_[2]);
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         if (kv_after_q) cudaStreamWaitEvent(v_.qs_[0], v_.qev_[0], 0);
         {
             PdlScope pz(pdl, true);
+            f2(l, 2 * kF2KProj, v_.qs_[0]);
             dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD),
                        n, v_.qs_[0]);
+            f2(l, 2 * kF2KProj + 1, v_.qs_[0]);
         }
         cudaStreamWaitEvent(v_.qs_[0], v_.qev_[1], 0);
         {
             QsaDecKvPost ka = kv_post_args();
             ka.part = 1;
+            f2(l, 2 * kF2KvPostK, v_.qs_[0]);
             kv_post(ka, v_.qs_[0]);
+            f2(l, 2 * kF2KvPostK + 1, v_.qs_[0]);
         }
         cudaEventRecord(v_.qev_[3], v_.qs_[0]);
         if (!kv_after_q) launch_wq();
@@ -181,7 +219,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         {
             QsaDecQPost qp1 = q_post_args();
             qp1.part = 1;
+            f2(l, 2 * kF2QPost1, cs);
             qsa_dec_q_post(qp1, n, s, rope_scaling(), cs);
+            f2(l, 2 * kF2QPost1 + 1, cs);
         }
         if (qhalf) {   // the gate rows on the K branch, its appends done; the merge waits for them
             cudaEventRecord(v_.qev_[0], cs);
